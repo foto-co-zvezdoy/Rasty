@@ -11,8 +11,8 @@ use grammers_client::tl;
 use grammers_client::{Client, SignInError};
 use grammers_mtsender::{InvocationError, SenderPool, UpdatesConfiguration};
 use grammers_session::storages::SqliteSession;
-use grammers_session::types::{PeerId, PeerRef};
-use modules::{Action, CommandContext, Host, ModuleSet};
+use grammers_session::types::{PeerId, PeerKind, PeerRef};
+use modules::{Action, CommandContext, Host, ModuleSet, TgCall};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{BufRead, Write};
@@ -23,11 +23,16 @@ use tracing::{debug, error, info, warn};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+
+
+
+
 #[derive(Clone)]
 struct State {
     cfg: Arc<Config>,
     client: Client,
     modules: ModuleHandle,
+
 
     module_index: Arc<std::sync::Mutex<Vec<(String, Vec<String>)>>>,
     db_path: PathBuf,
@@ -35,14 +40,19 @@ struct State {
     started_unix: i64,
     args: Arc<Vec<String>>,
 
+
+
+
     peers: Arc<std::sync::Mutex<HashMap<PeerId, PeerRef>>>,
     farms: Arc<std::sync::Mutex<HashMap<i64, FarmTask>>>,
     cmd_times: Arc<std::sync::Mutex<Vec<Instant>>>,
     api_suspend_until: Arc<std::sync::Mutex<Option<Instant>>>,
     self_bare_id: Option<i64>,
-    ai_times: Arc<std::sync::Mutex<Vec<Instant>>>,
+    work_dir: PathBuf,
+    has_watchers: Arc<std::sync::atomic::AtomicBool>,
     infra: Arc<std::sync::Mutex<Infra>>,
     infra_path: PathBuf,
+
 
     last_ping_ms: Arc<std::sync::Mutex<Option<f64>>>,
 }
@@ -64,6 +74,10 @@ struct FarmTask {
     next_send: Arc<std::sync::atomic::AtomicI64>,
 }
 
+
+
+
+
 #[derive(Clone)]
 struct ModuleHandle {
     tx: std::sync::mpsc::Sender<ModuleRequest>,
@@ -73,12 +87,15 @@ enum ModuleRequest {
     Load {
         path: PathBuf,
         reply: tokio::sync::oneshot::Sender<
-            std::result::Result<(Vec<String>, Vec<(String, Vec<String>)>), String>,
+            std::result::Result<
+                (Vec<String>, Vec<(String, Vec<String>)>, Vec<Action>, bool),
+                String,
+            >,
         >,
     },
     Unload {
         name: String,
-        reply: tokio::sync::oneshot::Sender<(bool, Vec<(String, Vec<String>)>)>,
+        reply: tokio::sync::oneshot::Sender<(bool, Vec<(String, Vec<String>)>, bool)>,
     },
     Run {
         cmd: String,
@@ -86,6 +103,18 @@ enum ModuleRequest {
         reply: tokio::sync::oneshot::Sender<
             Option<(String, std::result::Result<Vec<Action>, String>)>,
         >,
+    },
+    Watcher {
+        ctx: CommandContext,
+        reply: tokio::sync::oneshot::Sender<Vec<Action>>,
+    },
+    ReadyAll {
+        reply: tokio::sync::oneshot::Sender<Vec<Action>>,
+    },
+    Placeholder {
+        name: String,
+        data: serde_json::Value,
+        reply: tokio::sync::oneshot::Sender<Option<String>>,
     },
 }
 
@@ -99,67 +128,90 @@ fn module_index_of(set: &ModuleSet) -> Vec<(String, Vec<String>)> {
 fn spawn_module_thread(
     modules_dir: PathBuf,
     host: Host,
-) -> (ModuleHandle, Vec<(String, Vec<String>)>, Vec<String>) {
+    actions_tx: tokio::sync::mpsc::UnboundedSender<Vec<Action>>,
+) -> (ModuleHandle, Vec<(String, Vec<String>)>, Vec<String>, bool) {
     let (tx, rx) = std::sync::mpsc::channel::<ModuleRequest>();
     let (init_tx, init_rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("lua-modules".into())
         .spawn(move || {
 
+
+
             let mut set = ModuleSet::default();
             set.host = host;
             let errors = set.load_dir(&modules_dir);
-            let _ = init_tx.send((module_index_of(&set), errors));
-            while let Ok(req) = rx.recv() {
-                match req {
-                    ModuleRequest::Load { path, reply } => {
-                        let result = set
-                            .load_file(&path)
-                            .map(|cmds| (cmds, module_index_of(&set)))
-                            .map_err(|e| format!("{e:#}"));
-                        let _ = reply.send(result);
+            let _ = init_tx.send((module_index_of(&set), errors, set.has_watchers()));
+            loop {
+                let wait = set
+                    .next_timer_in()
+                    .unwrap_or(Duration::from_millis(500))
+                    .min(Duration::from_millis(500));
+                match rx.recv_timeout(wait) {
+                    Ok(req) => match req {
+                        ModuleRequest::Load { path, reply } => {
+                            let result = set
+                                .load_file(&path)
+                                .map(|(cmds, actions)| {
+                                    (cmds, module_index_of(&set), actions, set.has_watchers())
+                                })
+                                .map_err(|e| format!("{e:#}"));
+                            let _ = reply.send(result);
+                        }
+                        ModuleRequest::Unload { name, reply } => {
+                            let removed = set.unload(&name);
+                            let _ = reply.send((
+                                removed,
+                                module_index_of(&set),
+                                set.has_watchers(),
+                            ));
+                        }
+                        ModuleRequest::Run { cmd, ctx, reply } => {
+                            let _ = reply.send(set.run_command(&cmd, &ctx));
+                        }
+                        ModuleRequest::Watcher { ctx, reply } => {
+                            let _ = reply.send(set.run_watchers(&ctx));
+                        }
+                        ModuleRequest::ReadyAll { reply } => {
+                            let _ = reply.send(set.run_all_ready());
+                        }
+                        ModuleRequest::Placeholder { name, data, reply } => {
+                            let _ = reply.send(set.placeholder(&name, &data));
+                        }
+                    },
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let actions = set.run_due_timers();
+                        if !actions.is_empty() {
+                            let _ = actions_tx.send(actions);
+                        }
                     }
-                    ModuleRequest::Unload { name, reply } => {
-                        let removed = set.unload(&name);
-                        let _ = reply.send((removed, module_index_of(&set)));
-                    }
-                    ModuleRequest::Run { cmd, ctx, reply } => {
-                        let result = set.find_command(&cmd).map(|(module, func)| {
-                            let name = module.name.clone();
-                            let host = set.host.clone();
-                            (
-                                name,
-                                modules::run_command(module, func, &host, &ctx)
-                                    .map_err(|e| format!("{e:#}")),
-                            )
-                        });
-                        let _ = reply.send(result);
-                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
         })
         .expect("spawn lua-modules thread");
-    let (index, errors) = init_rx.recv().unwrap_or_default();
-    (ModuleHandle { tx }, index, errors)
+    let (index, errors, has_watchers) = init_rx.recv().unwrap_or_default();
+    (ModuleHandle { tx }, index, errors, has_watchers)
 }
 
 impl ModuleHandle {
     async fn load(
         &self,
         path: PathBuf,
-    ) -> std::result::Result<(Vec<String>, Vec<(String, Vec<String>)>), String> {
+    ) -> std::result::Result<(Vec<String>, Vec<(String, Vec<String>)>, Vec<Action>, bool), String>
+    {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(ModuleRequest::Load { path, reply })
             .map_err(|_| "module thread is gone".to_string())?;
         rx.await.map_err(|_| "module thread dropped reply".to_string())?
     }
-    async fn unload(&self, name: String) -> (bool, Vec<(String, Vec<String>)>) {
+    async fn unload(&self, name: String) -> (bool, Vec<(String, Vec<String>)>, bool) {
         let (reply, rx) = tokio::sync::oneshot::channel();
         if self.tx.send(ModuleRequest::Unload { name, reply }).is_err() {
-            return (false, Vec::new());
+            return (false, Vec::new(), false);
         }
-        rx.await.unwrap_or((false, Vec::new()))
+        rx.await.unwrap_or((false, Vec::new(), false))
     }
     async fn run(
         &self,
@@ -171,6 +223,38 @@ impl ModuleHandle {
             return None;
         }
         rx.await.ok().flatten()
+    }
+    async fn watcher(&self, ctx: CommandContext) -> Vec<Action> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        if self.tx.send(ModuleRequest::Watcher { ctx, reply }).is_err() {
+            return Vec::new();
+        }
+        rx.await.unwrap_or_default()
+    }
+    async fn ready_all(&self) -> Vec<Action> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        if self.tx.send(ModuleRequest::ReadyAll { reply }).is_err() {
+            return Vec::new();
+        }
+        rx.await.unwrap_or_default()
+    }
+    async fn placeholder(&self, name: &str, data: serde_json::Value) -> Option<String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        if self
+            .tx
+            .send(ModuleRequest::Placeholder {
+                name: name.to_string(),
+                data,
+                reply,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        match tokio::time::timeout(Duration::from_secs(2), rx).await {
+            Ok(Ok(v)) => v,
+            _ => None,
+        }
     }
 }
 
@@ -203,6 +287,8 @@ fn rss_mb() -> f64 {
     0.0
 }
 
+
+
 async fn with_flood<T, F, Fut>(mut op: F) -> std::result::Result<T, InvocationError>
 where
     F: FnMut() -> Fut,
@@ -228,9 +314,12 @@ where
     }
 }
 
+
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
+
+
 
 fn cem(id: i64, fallback: &str) -> String {
     format!("<tg-emoji emoji-id=\"{id}\">{fallback}</tg-emoji>")
@@ -260,6 +349,9 @@ fn load_pct() -> f64 {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
     load1 / cores * 100.0
 }
+
+
+
 
 fn parse_markup(html: &str) -> (String, Vec<tl::enums::MessageEntity>) {
     #[derive(Clone)]
@@ -318,11 +410,15 @@ fn parse_markup(html: &str) -> (String, Vec<tl::enums::MessageEntity>) {
     (text, entities)
 }
 
+
+
+
 async fn resolve_peer_ref(
     state: &State,
     peer_id: PeerId,
     msg: Option<&grammers_client::update::Message>,
 ) -> PeerRef {
+
 
     if let Some(r) = state.peers.lock().unwrap().get(&peer_id) {
         return *r;
@@ -353,6 +449,8 @@ async fn resolve_peer_ref(
     peer_id.to_ambient_ref()
 }
 
+
+
 async fn warm_peers(state: &State) {
     let mut iter = state.client.iter_dialogs();
     let mut n = 0usize;
@@ -376,6 +474,9 @@ async fn warm_peers(state: &State) {
     }
     info!("peer cache warmed: {n} dialogs");
 }
+
+
+
 
 async fn edit_html(state: &State, msg: &grammers_client::update::Message, html: String) {
     let peer = resolve_peer_ref(state, msg.peer_id(), Some(msg)).await;
@@ -429,25 +530,37 @@ fn input_html(html: &str) -> InputMessage {
     InputMessage::new().text(text).fmt_entities(entities)
 }
 
+
 async fn execute_actions(
     state: &State,
-    msg: &grammers_client::update::Message,
+    msg: Option<&grammers_client::update::Message>,
     actions: Vec<Action>,
 ) {
     for action in actions {
         match action {
-            Action::Edit(t) => edit_html(state, msg, t).await,
-            Action::Reply(t) => respond_html(state, msg, t).await,
+            Action::Edit(t) => match msg {
+                Some(m) => edit_html(state, m, t).await,
+                None => warn!("module edit without a message context, skipped"),
+            },
+            Action::Reply(t) => match msg {
+                Some(m) => respond_html(state, m, t).await,
+                None => warn!("module reply without a message context, skipped"),
+            },
             Action::SleepMs(ms) => {
                 tokio::time::sleep(Duration::from_millis(ms.min(30_000))).await;
             }
             Action::React(emoji) => {
-                let peer = resolve_peer_ref(state, msg.peer_id(), Some(msg)).await;
-                if let Err(e) = state.client.send_reactions(peer, msg.id(), emoji.as_str()).await {
-                    error!("module react failed: {e}");
+                if let Some(msg) = msg {
+                    let peer = resolve_peer_ref(state, msg.peer_id(), Some(msg)).await;
+                    if let Err(e) =
+                        state.client.send_reactions(peer, msg.id(), emoji.as_str()).await
+                    {
+                        error!("module react failed: {e}");
+                    }
                 }
             }
             Action::Delete => {
+                let Some(msg) = msg else { continue };
                 let peer = resolve_peer_ref(state, msg.peer_id(), Some(msg)).await;
                 let client = state.client.clone();
                 let id = msg.id();
@@ -486,6 +599,7 @@ async fn execute_actions(
                 chat_id,
                 path,
                 caption,
+                as_photo,
             } => {
                 let Some(peer_id) = PeerId::from_bot_api_dialog_id(chat_id) else {
                     error!("tg.send_file: invalid chat_id {chat_id}");
@@ -499,13 +613,12 @@ async fn execute_actions(
                     let caption = caption.clone();
                     async move {
                         let uploaded = client.upload_file(&path).await?;
-                        client
-                            .send_message(
-                                peer,
-                                input_html(&caption).document(uploaded),
-                            )
-                            .await
-                            .map(|_| ())
+                        let input = if as_photo {
+                            input_html(&caption).photo(uploaded)
+                        } else {
+                            input_html(&caption).document(uploaded)
+                        };
+                        client.send_message(peer, input).await.map(|_| ())
                     }
                 })
                 .await
@@ -514,6 +627,1027 @@ async fn execute_actions(
                 }
             }
         }
+    }
+}
+
+
+async fn build_command_context(
+    msg: &grammers_client::update::Message,
+    args: String,
+) -> CommandContext {
+    let replied = if msg.reply_to_message_id().is_some() {
+        msg.get_reply().await.ok().flatten()
+    } else {
+        None
+    };
+    let (reply_has_media, reply_ttl, reply_file_ext) = replied
+        .as_ref()
+        .map(|m| media_info(m))
+        .unwrap_or((false, 0, String::new()));
+    CommandContext {
+        args,
+        chat_id: msg.peer_id().bot_api_dialog_id().unwrap_or(0),
+        sender_id: msg
+            .sender_id()
+            .and_then(|id| id.bot_api_dialog_id())
+            .unwrap_or(0),
+        msg_id: msg.id() as i64,
+        text: msg.text().to_string(),
+        date: msg.date().as_second(),
+        outgoing: msg.outgoing(),
+        chat_type: match msg.peer_id().kind() {
+            PeerKind::User => "private".to_string(),
+            PeerKind::Chat => "group".to_string(),
+            PeerKind::Channel => "channel".to_string(),
+            _ => "unknown".to_string(),
+        },
+        sender_name: msg
+            .sender()
+            .and_then(|p| p.name().map(|n| n.to_string()))
+            .unwrap_or_default(),
+        reply_text: replied
+            .as_ref()
+            .map(|m| m.text().to_string())
+            .unwrap_or_default(),
+        reply_sender_id: replied
+            .as_ref()
+            .and_then(|m| m.sender_id())
+            .and_then(|id| id.bot_api_dialog_id())
+            .unwrap_or(0),
+        reply_msg_id: replied.as_ref().map(|m| m.id() as i64).unwrap_or(0),
+        reply_has_media,
+        reply_ttl,
+        reply_file_ext,
+    }
+}
+
+
+fn media_info(msg: &grammers_client::message::Message) -> (bool, i64, String) {
+    let tl::enums::Message::Message(m) = &msg.raw else {
+        return (false, 0, String::new());
+    };
+    match &m.media {
+        Some(tl::enums::MessageMedia::Photo(p)) => {
+            (true, p.ttl_seconds.unwrap_or(0) as i64, ".jpg".to_string())
+        }
+        Some(tl::enums::MessageMedia::Document(d)) => {
+            let ext = match &d.document {
+                Some(tl::enums::Document::Document(doc)) => doc
+                    .attributes
+                    .iter()
+                    .find_map(|a| match a {
+                        tl::enums::DocumentAttribute::Filename(f) => f
+                            .file_name
+                            .rsplit_once('.')
+                            .map(|(_, e)| format!(".{e}")),
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            (true, d.ttl_seconds.unwrap_or(0) as i64, ext)
+        }
+        Some(_) => (true, 0, String::new()),
+        None => (false, 0, String::new()),
+    }
+}
+
+fn media_type_of(msg: &grammers_client::message::Message) -> &'static str {
+    let tl::enums::Message::Message(m) = &msg.raw else {
+        return "service";
+    };
+    match &m.media {
+        None => "text",
+        Some(tl::enums::MessageMedia::Photo(_)) => "photo",
+        Some(tl::enums::MessageMedia::Document(_)) => "document",
+        Some(tl::enums::MessageMedia::Geo(_)) => "geo",
+        Some(tl::enums::MessageMedia::Contact(_)) => "contact",
+        Some(tl::enums::MessageMedia::Poll(_)) => "poll",
+        Some(tl::enums::MessageMedia::WebPage(_)) => "webpage",
+        Some(_) => "media",
+    }
+}
+
+fn msg_json(msg: &grammers_client::message::Message) -> serde_json::Value {
+    let (has_media, ttl, ext) = media_info(msg);
+    serde_json::json!({
+        "id": msg.id(),
+        "chat_id": msg.peer_id().bot_api_dialog_id().unwrap_or(0),
+        "sender_id": msg.sender_id().and_then(|id| id.bot_api_dialog_id()).unwrap_or(0),
+        "sender_name": msg.sender().and_then(|p| p.name().map(|n| n.to_string())),
+        "text": msg.text(),
+        "date": msg.date().as_second(),
+        "outgoing": msg.outgoing(),
+        "reply_to_id": msg.reply_to_message_id(),
+        "has_media": has_media,
+        "media_type": media_type_of(msg),
+        "ttl": ttl,
+        "file_ext": ext,
+        "views": msg.view_count(),
+        "pinned": msg.pinned(),
+    })
+}
+
+fn peer_json(peer: &grammers_client::peer::Peer) -> serde_json::Value {
+    use grammers_client::peer::Peer;
+    let (kind, bot) = match peer {
+        Peer::User(u) => ("user", u.is_bot()),
+        Peer::Group(_) => ("group", false),
+        Peer::Channel(_) => ("channel", false),
+        _ => ("unknown", false),
+    };
+    serde_json::json!({
+        "id": peer.id().bot_api_dialog_id().unwrap_or(0),
+        "name": peer.name(),
+        "username": peer.username(),
+        "kind": kind,
+        "bot": bot,
+    })
+}
+
+
+
+async fn resolve_chat_value(
+    state: &State,
+    value: &serde_json::Value,
+) -> std::result::Result<PeerRef, String> {
+    match value {
+        serde_json::Value::Number(n) => {
+            let id = n.as_i64().ok_or("chat id must be an integer")?;
+            let peer_id = PeerId::from_bot_api_dialog_id(id)
+                .ok_or_else(|| format!("invalid chat id {id}"))?;
+            Ok(resolve_peer_ref(state, peer_id, None).await)
+        }
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            if s == "me" || s == "self" {
+                let id = state.self_bare_id.ok_or("own id is unknown")?;
+                let peer_id = PeerId::from_bot_api_dialog_id(id)
+                    .ok_or("invalid own id")?;
+                return Ok(resolve_peer_ref(state, peer_id, None).await);
+            }
+            if let Ok(id) = s.parse::<i64>() {
+                let peer_id = PeerId::from_bot_api_dialog_id(id)
+                    .ok_or_else(|| format!("invalid chat id {id}"))?;
+                return Ok(resolve_peer_ref(state, peer_id, None).await);
+            }
+            let name = s.trim_start_matches('@');
+            match state.client.resolve_username(name).await {
+                Ok(Some(peer)) => {
+                    let peer_id = peer.id();
+                    match peer.to_ref().await {
+                        Ok(Some(r)) => {
+                            state.peers.lock().unwrap().insert(peer_id, r);
+                            Ok(r)
+                        }
+                        _ => Ok(resolve_peer_ref(state, peer_id, None).await),
+                    }
+                }
+                Ok(None) => Err(format!("@{name} not found")),
+                Err(e) => Err(format!("resolve @{name}: {e}")),
+            }
+        }
+        _ => Err("chat argument must be a number id or a username string".to_string()),
+    }
+}
+
+
+
+async fn resolve_user_ref(
+    state: &State,
+    chat: PeerRef,
+    value: &serde_json::Value,
+) -> std::result::Result<PeerRef, String> {
+    if let serde_json::Value::String(s) = value {
+        if s.trim() != "me" && s.trim().parse::<i64>().is_err() {
+            return resolve_chat_value(state, value).await;
+        }
+    }
+    let id = match value {
+        serde_json::Value::Number(n) => n.as_i64().ok_or("user id must be an integer")?,
+        serde_json::Value::String(s) if s.trim() == "me" => {
+            state.self_bare_id.ok_or("own id is unknown")?
+        }
+        serde_json::Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| "user id must be an integer or username".to_string())?,
+        _ => return Err("user argument must be a number id or username".to_string()),
+    };
+    let peer_id = PeerId::from_bot_api_dialog_id(id)
+        .ok_or_else(|| format!("invalid user id {id}"))?;
+    if let Some(r) = state.peers.lock().unwrap().get(&peer_id) {
+        return Ok(*r);
+    }
+    if let Ok(peer) = state.client.resolve_peer(peer_id.to_ambient_ref()).await {
+        if let Ok(Some(r)) = peer.to_ref().await {
+            state.peers.lock().unwrap().insert(peer_id, r);
+            return Ok(r);
+        }
+    }
+    let mut iter = state.client.iter_participants(chat);
+    let mut scanned = 0usize;
+    loop {
+        match iter.next().await {
+            Ok(Some(participant)) => {
+                scanned += 1;
+                if participant.user.id() == peer_id {
+                    if let Ok(Some(r)) = participant.user.to_ref().await {
+                        state.peers.lock().unwrap().insert(peer_id, r);
+                        return Ok(r);
+                    }
+                    return Err(format!(
+                        "user {id} is in the chat but Telegram gave no access_hash"
+                    ));
+                }
+                if scanned >= 5000 {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => return Err(format!("participants: {e}")),
+        }
+    }
+    Err(format!(
+        "user {id} not found among chat participants (scanned {scanned})"
+    ))
+}
+
+fn param<'a>(params: &'a [serde_json::Value], i: usize) -> &'a serde_json::Value {
+    params.get(i).unwrap_or(&serde_json::Value::Null)
+}
+
+fn param_str(params: &[serde_json::Value], i: usize) -> String {
+    param(params, i).as_str().unwrap_or_default().to_string()
+}
+
+fn param_i64(params: &[serde_json::Value], i: usize, default: i64) -> i64 {
+    param(params, i).as_i64().unwrap_or(default)
+}
+
+fn param_ids(params: &[serde_json::Value], i: usize) -> Vec<i32> {
+    match param(params, i) {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|v| v.as_i64().map(|n| n as i32))
+            .collect(),
+        serde_json::Value::Number(n) => n.as_i64().map(|v| vec![v as i32]).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+macro_rules! collect_iter {
+    ($iter:expr, $limit:expr) => {{
+        let mut iter = $iter;
+        let mut out = Vec::new();
+        let mut result: std::result::Result<serde_json::Value, String> =
+            Ok(serde_json::Value::Array(Vec::new()));
+        while out.len() < $limit {
+            match iter.next().await {
+                Ok(Some(msg)) => out.push(msg_json(&msg)),
+                Ok(None) => break,
+                Err(e) => {
+                    result = Err(e.to_string());
+                    break;
+                }
+            }
+        }
+        if result.is_ok() {
+            result = Ok(serde_json::Value::Array(out));
+        }
+        result
+    }};
+}
+
+
+
+async fn tg_bridge(
+    state: &State,
+    call: TgCall,
+) -> std::result::Result<serde_json::Value, String> {
+    let params: Vec<serde_json::Value> = match &call.params {
+        serde_json::Value::Array(items) => items.clone(),
+        _ => Vec::new(),
+    };
+    let client = &state.client;
+    match call.method.as_str() {
+        "me" => {
+            let me = client.get_me().await.map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({
+                "id": me.id().bot_api_dialog_id().unwrap_or(0),
+                "name": me.full_name(),
+                "first_name": me.first_name(),
+                "username": me.username(),
+                "bot": me.is_bot(),
+            }))
+        }
+        "resolve" => {
+            let peer_ref = resolve_chat_value(state, param(&params, 0)).await?;
+            let peer = client
+                .resolve_peer(peer_ref)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(peer_json(&peer))
+        }
+        "user_info" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            let mut info = match client.resolve_peer(chat).await {
+                Ok(peer) => peer_json(&peer),
+                Err(_) => serde_json::json!({"id": param(&params, 0)}),
+            };
+            if let Ok(res) = client
+                .invoke(&tl::functions::users::GetFullUser { id: chat.into() })
+                .await
+            {
+                let tl::enums::users::UserFull::Full(full) = res;
+                let tl::enums::UserFull::Full(f) = &full.full_user;
+                if let Some(obj) = info.as_object_mut() {
+                    obj.insert("about".into(), serde_json::json!(f.about));
+                    obj.insert(
+                        "common_chats".into(),
+                        serde_json::json!(f.common_chats_count),
+                    );
+                }
+            }
+            Ok(info)
+        }
+        "chat_info" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            let mut info = match client.resolve_peer(chat).await {
+                Ok(peer) => peer_json(&peer),
+                Err(e) => return Err(e.to_string()),
+            };
+            let full = match chat.id.kind() {
+                PeerKind::Channel => client
+                    .invoke(&tl::functions::channels::GetFullChannel {
+                        channel: chat.into(),
+                    })
+                    .await
+                    .ok(),
+                PeerKind::Chat => {
+                    let chat_id = chat.id.bot_api_dialog_id().unwrap_or(0);
+                    client
+                        .invoke(&tl::functions::messages::GetFullChat {
+                            chat_id: -chat_id,
+                        })
+                        .await
+                        .ok()
+                }
+                _ => None,
+            };
+            if let (Some(full), Some(obj)) = (full, info.as_object_mut()) {
+                let tl::enums::messages::ChatFull::Full(full) = full;
+                match full.full_chat {
+                    tl::enums::ChatFull::ChannelFull(f) => {
+                        obj.insert("about".into(), serde_json::json!(f.about));
+                        obj.insert(
+                            "participants".into(),
+                            serde_json::json!(f.participants_count),
+                        );
+                        obj.insert("admins".into(), serde_json::json!(f.admins_count));
+                        obj.insert("online".into(), serde_json::json!(f.online_count));
+                        obj.insert("pinned_id".into(), serde_json::json!(f.pinned_msg_id));
+                    }
+                    tl::enums::ChatFull::Full(f) => {
+                        obj.insert("about".into(), serde_json::json!(f.about));
+                        obj.insert("pinned_id".into(), serde_json::json!(f.pinned_msg_id));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(info)
+        }
+        "dialogs" => {
+            let limit = param_i64(&params, 0, 100).clamp(1, 1000) as usize;
+            let mut iter = client.iter_dialogs();
+            let mut out = Vec::new();
+            while out.len() < limit {
+                match iter.next().await {
+                    Ok(Some(dialog)) => {
+                        let mut item = peer_json(&dialog.peer);
+                        if let Some(obj) = item.as_object_mut() {
+                            let unread = match &dialog.raw {
+                                tl::enums::Dialog::Dialog(d) => d.unread_count,
+                                _ => 0,
+                            };
+                            obj.insert("unread".into(), serde_json::json!(unread));
+                            obj.insert(
+                                "last_message".into(),
+                                dialog
+                                    .last_message
+                                    .as_ref()
+                                    .map(|m| serde_json::json!(m.text()))
+                                    .unwrap_or(serde_json::Value::Null),
+                            );
+                        }
+                        out.push(item);
+                    }
+                    Ok(None) => break,
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+        "history" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            let limit = param_i64(&params, 1, 100).clamp(1, 500) as usize;
+            let offset_id = param_i64(&params, 2, 0) as i32;
+            let mut iter = client.iter_messages(chat).limit(limit);
+            if offset_id != 0 {
+                iter = iter.offset_id(offset_id);
+            }
+            collect_iter!(iter, limit)
+        }
+        "get_message" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            let id = param_i64(&params, 1, 0) as i32;
+            let msgs = client
+                .get_messages_by_id(chat, &[id])
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(msgs
+                .into_iter()
+                .next()
+                .flatten()
+                .map(|m| msg_json(&m))
+                .unwrap_or(serde_json::Value::Null))
+        }
+        "get_messages" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            let ids = param_ids(&params, 1);
+            if ids.len() > 100 {
+                return Err("get_messages: at most 100 ids per call".to_string());
+            }
+            let msgs = client
+                .get_messages_by_id(chat, &ids)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::Value::Array(
+                msgs.into_iter()
+                    .map(|m| m.map(|m| msg_json(&m)).unwrap_or(serde_json::Value::Null))
+                    .collect(),
+            ))
+        }
+        "search" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            let query = param_str(&params, 1);
+            let limit = param_i64(&params, 2, 100).clamp(1, 500) as usize;
+            let iter = client.search_messages(chat).query(&query);
+            collect_iter!(iter, limit)
+        }
+        "search_global" => {
+            let query = param_str(&params, 0);
+            let limit = param_i64(&params, 1, 100).clamp(1, 500) as usize;
+            let iter = client.search_all_messages().query(&query);
+            collect_iter!(iter, limit)
+        }
+        "participants" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            let limit = param_i64(&params, 1, 200).clamp(1, 1000) as usize;
+            let mut iter = client.iter_participants(chat);
+            let mut out = Vec::new();
+            while out.len() < limit {
+                match iter.next().await {
+                    Ok(Some(p)) => {
+                        let role = format!("{:?}", p.role);
+                        let role = if role.starts_with("Creator") {
+                            "creator"
+                        } else if role.starts_with("Admin") {
+                            "admin"
+                        } else if role.starts_with("Banned") {
+                            "banned"
+                        } else if role.starts_with("Left") {
+                            "left"
+                        } else {
+                            "member"
+                        };
+                        out.push(serde_json::json!({
+                            "id": p.user.id().bot_api_dialog_id().unwrap_or(0),
+                            "name": p.user.full_name(),
+                            "username": p.user.username(),
+                            "bot": p.user.is_bot(),
+                            "role": role,
+                        }));
+                    }
+                    Ok(None) => break,
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+        "pinned" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            let msg = client
+                .get_pinned_message(chat)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(msg.map(|m| msg_json(&m)).unwrap_or(serde_json::Value::Null))
+        }
+        "send_message" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            let text = param_str(&params, 1);
+            let reply_to = param(&params, 2).as_i64().filter(|v| *v != 0).map(|v| v as i32);
+            let client2 = client.clone();
+            let sent = with_flood(|| {
+                let client = client2.clone();
+                let text = text.clone();
+                async move {
+                    client
+                        .send_message(chat, input_html(&text).reply_to(reply_to))
+                        .await
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(serde_json::json!(sent.id()))
+        }
+        "edit_message" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            let id = param_i64(&params, 1, 0) as i32;
+            let text = param_str(&params, 2);
+            let client2 = client.clone();
+            with_flood(|| {
+                let client = client2.clone();
+                let text = text.clone();
+                async move { client.edit_message(chat, id, input_html(&text)).await }
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(serde_json::json!(true))
+        }
+        "delete_messages" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            let ids = param_ids(&params, 1);
+            let client2 = client.clone();
+            let deleted = with_flood(|| {
+                let client = client2.clone();
+                let ids = ids.clone();
+                async move { client.delete_messages(chat, &ids).await }
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(serde_json::json!(deleted))
+        }
+        "forward" => {
+            let from = resolve_chat_value(state, param(&params, 0)).await?;
+            let to = resolve_chat_value(state, param(&params, 1)).await?;
+            let ids = param_ids(&params, 2);
+            let sent = client
+                .forward_messages(to, &ids, from)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::Value::Array(
+                sent.into_iter()
+                    .map(|m| {
+                        m.map(|m| serde_json::json!(m.id()))
+                            .unwrap_or(serde_json::Value::Null)
+                    })
+                    .collect(),
+            ))
+        }
+        "react" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            let id = param_i64(&params, 1, 0) as i32;
+            let emoji = param_str(&params, 2);
+            if emoji.is_empty() {
+                client
+                    .send_reactions(
+                        chat,
+                        id,
+                        grammers_client::message::InputReactions::remove(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+            } else {
+                client
+                    .send_reactions(chat, id, emoji.as_str())
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(serde_json::json!(true))
+        }
+        "pin" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            client
+                .pin_message(chat, param_i64(&params, 1, 0) as i32)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::json!(true))
+        }
+        "unpin" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            client
+                .unpin_message(chat, param_i64(&params, 1, 0) as i32)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::json!(true))
+        }
+        "unpin_all" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            client
+                .unpin_all_messages(chat)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::json!(true))
+        }
+        "mark_read" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            client.mark_as_read(chat).await.map_err(|e| e.to_string())?;
+            Ok(serde_json::json!(true))
+        }
+        "typing" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            client
+                .action(chat)
+                .oneshot(tl::types::SendMessageTypingAction {})
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::json!(true))
+        }
+        "send_media" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            let source = param(&params, 1).clone();
+            let caption = param_str(&params, 2);
+            let reply_to = param(&params, 3).as_i64().filter(|v| *v != 0).map(|v| v as i32);
+            let as_photo = param(&params, 4).as_bool().unwrap_or(false);
+            let (path, cleanup) = if let Some(url) = source.get("url").and_then(|v| v.as_str())
+            {
+                let url = url.to_string();
+                let dir = state.work_dir.join("downloads");
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let name = url
+                    .split('?')
+                    .next()
+                    .unwrap_or(&url)
+                    .rsplit('/')
+                    .next()
+                    .filter(|f| !f.is_empty() && f.contains('.'))
+                    .unwrap_or(if as_photo { "photo.jpg" } else { "file.bin" })
+                    .to_string();
+                let path = dir.join(format!(".send-{}-{name}", std::process::id()));
+                let path2 = path.clone();
+                tokio::task::spawn_blocking(move || {
+                    let resp = ureq::AgentBuilder::new()
+                        .timeout(Duration::from_secs(60))
+                        .build()
+                        .get(&url)
+                        .call()
+                        .map_err(|e| format!("download {url}: {e}"))?;
+                    let mut buf = Vec::new();
+                    use std::io::Read;
+                    resp.into_reader()
+                        .take(20 * 1024 * 1024 + 1)
+                        .read_to_end(&mut buf)
+                        .map_err(|e| format!("download read: {e}"))?;
+                    if buf.len() > 20 * 1024 * 1024 {
+                        return Err("file larger than 20 MiB, refusing".to_string());
+                    }
+                    std::fs::write(&path2, &buf).map_err(|e| e.to_string())?;
+                    Ok::<(), String>(())
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                (path, true)
+            } else if let Some(p) = source.get("path").and_then(|v| v.as_str()) {
+                (PathBuf::from(p), false)
+            } else {
+                return Err("send_media: source must be {url=...} or {path=...}".to_string());
+            };
+            let result = async {
+                let uploaded = client.upload_file(&path).await.map_err(|e| e.to_string())?;
+                let input = if as_photo {
+                    input_html(&caption).photo(uploaded).reply_to(reply_to)
+                } else {
+                    input_html(&caption).document(uploaded).reply_to(reply_to)
+                };
+                let sent = client
+                    .send_message(chat, input)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok::<i32, String>(sent.id())
+            }
+            .await;
+            if cleanup {
+                let _ = std::fs::remove_file(&path);
+            }
+            Ok(serde_json::json!(result?))
+        }
+        "inline" => {
+            let bot = resolve_chat_value(state, param(&params, 0)).await?;
+            let query = param_str(&params, 1);
+            let mut iter = client.inline_query(bot, &query);
+            if !param(&params, 2).is_null() {
+                let peer = resolve_chat_value(state, param(&params, 2)).await?;
+                iter = iter.peer(peer);
+            }
+            let mut out = Vec::new();
+            loop {
+                match iter.next().await {
+                    Ok(Some(result)) => {
+                        let (title, description, kind) = match &result.raw {
+                            tl::enums::BotInlineResult::Result(r) => {
+                                (r.title.clone(), r.description.clone(), r.r#type.clone())
+                            }
+                            tl::enums::BotInlineResult::BotInlineMediaResult(r) => {
+                                (r.title.clone(), r.description.clone(), r.r#type.clone())
+                            }
+                        };
+                        out.push(serde_json::json!({
+                            "index": out.len() + 1,
+                            "id": result.id(),
+                            "title": title,
+                            "description": description,
+                            "type": kind,
+                            "bot": param(&params, 0),
+                            "query": query,
+                        }));
+                        if out.len() >= 50 {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => return Err(format!("inline_query: {e}")),
+                }
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+        "inline_click" | "inline_send" => {
+
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            let (bot_value, query, want_id, want_index) = if call.method == "inline_click" {
+                let r = param(&params, 1);
+                (
+                    r.get("bot").cloned().unwrap_or(serde_json::Value::Null),
+                    r.get("query")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    r.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    r.get("index").and_then(|v| v.as_i64()).unwrap_or(1),
+                )
+            } else {
+                (
+                    param(&params, 1).clone(),
+                    param_str(&params, 2),
+                    None,
+                    param_i64(&params, 3, 1),
+                )
+            };
+            let bot = resolve_chat_value(state, &bot_value).await?;
+            let mut iter = client.inline_query(bot, &query).peer(chat);
+            let mut index = 0i64;
+            loop {
+                match iter.next().await {
+                    Ok(Some(result)) => {
+                        index += 1;
+                        let chosen = match &want_id {
+                            Some(id) => result.id() == id,
+                            None => index == want_index,
+                        };
+                        if chosen {
+                            result.send(chat).await.map_err(|e| e.to_string())?;
+                            return Ok(serde_json::json!(true));
+                        }
+                    }
+                    Ok(None) => {
+                        return Err(format!(
+                            "inline result not found (bot returned {index} results)"
+                        ))
+                    }
+                    Err(e) => return Err(format!("inline_query: {e}")),
+                }
+            }
+        }
+        "download_media" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            let id = param_i64(&params, 1, 0) as i32;
+            let msgs = client
+                .get_messages_by_id(chat, &[id])
+                .await
+                .map_err(|e| e.to_string())?;
+            let msg = msgs
+                .into_iter()
+                .next()
+                .flatten()
+                .ok_or("message not found")?;
+            let (_, _, ext) = media_info(&msg);
+            let name = param(&params, 2)
+                .as_str()
+                .map(|f| f.rsplit('/').next().unwrap_or("media").to_string())
+                .filter(|f| !f.is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "media_{}_{}{}",
+                        chat.id.bot_api_dialog_id().unwrap_or(0),
+                        id,
+                        if ext.is_empty() { ".bin" } else { &ext }
+                    )
+                });
+            let dir = state.work_dir.join("downloads");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let path = dir.join(&name);
+            match msg.download_media(&path).await {
+                Ok(true) => {}
+                Ok(false) => return Err("message has no downloadable media".to_string()),
+                Err(e) => return Err(format!("download_media: {e}")),
+            }
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if size > 50 * 1024 * 1024 {
+                let _ = std::fs::remove_file(&path);
+                return Err("downloaded media larger than 50 MiB, removed".to_string());
+            }
+            Ok(serde_json::json!({
+                "path": format!("downloads/{name}"),
+                "size": size,
+            }))
+        }
+        "reupload_media" => {
+
+            let dest = resolve_chat_value(state, param(&params, 0)).await?;
+            let from = resolve_chat_value(state, param(&params, 1)).await?;
+            let id = param_i64(&params, 2, 0) as i32;
+            let filename = param(&params, 3)
+                .as_str()
+                .map(|f| f.rsplit('/').next().unwrap_or("media").to_string())
+                .filter(|f| !f.is_empty())
+                .unwrap_or_else(|| "media.bin".to_string());
+            let caption = param_str(&params, 4);
+            let msgs = client
+                .get_messages_by_id(from, &[id])
+                .await
+                .map_err(|e| e.to_string())?;
+            let msg = msgs
+                .into_iter()
+                .next()
+                .flatten()
+                .ok_or("message not found")?;
+            let dir = state.work_dir.join("downloads");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let path = dir.join(format!(".reupload-{}-{filename}", std::process::id()));
+            let result = async {
+                match msg.download_media(&path).await {
+                    Ok(true) => {}
+                    Ok(false) => return Err("message has no downloadable media".to_string()),
+                    Err(e) => return Err(format!("download_media: {e}")),
+                }
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if size > 50 * 1024 * 1024 {
+                    return Err("media larger than 50 MiB, refusing".to_string());
+                }
+                let uploaded = client.upload_file(&path).await.map_err(|e| e.to_string())?;
+                let lower = filename.to_lowercase();
+                let input = if lower.ends_with(".jpg")
+                    || lower.ends_with(".jpeg")
+                    || lower.ends_with(".png")
+                    || lower.ends_with(".webp")
+                {
+                    input_html(&caption).photo(uploaded)
+                } else {
+                    input_html(&caption).document(uploaded)
+                };
+                let sent = client
+                    .send_message(dest, input)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok::<i32, String>(sent.id())
+            }
+            .await;
+            let _ = std::fs::remove_file(&path);
+            Ok(serde_json::json!(result?))
+        }
+        "mute" | "unmute" | "ban" | "unban" | "kick" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            let user = resolve_user_ref(state, chat, param(&params, 1)).await?;
+            match call.method.as_str() {
+                "kick" => client
+                    .kick_participant(chat, user)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                "unmute" | "unban" => client
+                    .set_banned_rights(chat, user)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                "mute" => {
+                    let minutes = param_i64(&params, 2, 60);
+                    let mut builder = client
+                        .set_banned_rights(chat, user)
+                        .send_messages(false)
+                        .send_media(false)
+                        .send_stickers(false)
+                        .send_gifs(false)
+                        .send_polls(false);
+                    if minutes > 0 {
+                        builder = builder.duration(Duration::from_secs((minutes * 60) as u64));
+                    }
+                    builder.await.map_err(|e| e.to_string())?;
+                }
+                _ => {
+                    let days = param_i64(&params, 2, 0);
+                    let mut builder = client.set_banned_rights(chat, user).view_messages(false);
+                    if days > 0 {
+                        builder =
+                            builder.duration(Duration::from_secs((days * 86400) as u64));
+                    }
+                    builder.await.map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(serde_json::json!(true))
+        }
+        "invite" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            let user = resolve_user_ref(state, chat, param(&params, 1)).await?;
+            client
+                .invoke(&tl::functions::channels::InviteToChannel {
+                    channel: chat.into(),
+                    users: vec![user.into()],
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::json!(true))
+        }
+        "report_spam" => {
+            let peer = resolve_chat_value(state, param(&params, 0)).await?;
+            client
+                .invoke(&tl::functions::messages::ReportSpam {
+                    peer: peer.into(),
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::json!(true))
+        }
+        "block" | "unblock" => {
+            let peer = resolve_chat_value(state, param(&params, 0)).await?;
+            if call.method == "block" {
+                client
+                    .invoke(&tl::functions::contacts::Block {
+                        my_stories_from: false,
+                        id: peer.into(),
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+            } else {
+                client
+                    .invoke(&tl::functions::contacts::Unblock {
+                        my_stories_from: false,
+                        id: peer.into(),
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(serde_json::json!(true))
+        }
+        "join_chat" => {
+            let target = param_str(&params, 0);
+            if target.contains("t.me/+") || target.contains("joinchat/") {
+                let hash = target
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .trim_start_matches('+')
+                    .to_string();
+                client
+                    .invoke(&tl::functions::messages::ImportChatInvite { hash })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return Ok(serde_json::json!(true));
+            }
+            let peer = resolve_chat_value(state, param(&params, 0)).await?;
+            client.join_chat(peer).await.map_err(|e| e.to_string())?;
+            Ok(serde_json::json!(true))
+        }
+        "leave_chat" => {
+            let chat = resolve_chat_value(state, param(&params, 0)).await?;
+            match chat.id.kind() {
+                PeerKind::Channel => {
+                    client
+                        .invoke(&tl::functions::channels::LeaveChannel {
+                            channel: chat.into(),
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                PeerKind::Chat => {
+                    let me = client.get_me().await.map_err(|e| e.to_string())?;
+                    let me_ref = me
+                        .to_ref()
+                        .await
+                        .ok()
+                        .flatten()
+                        .ok_or("own peer ref unknown")?;
+                    client
+                        .invoke(&tl::functions::messages::DeleteChatUser {
+                            chat_id: chat.into(),
+                            user_id: me_ref.into(),
+                            revoke_history: false,
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                _ => return Err("leave_chat: not a group/channel".to_string()),
+            }
+            Ok(serde_json::json!(true))
+        }
+        other => Err(format!("unknown tg method {other}")),
     }
 }
 
@@ -582,6 +1716,7 @@ async fn handle_dlm(state: &State, msg: &grammers_client::update::Message, url: 
     install_module(state, msg, &filename, data).await;
 }
 
+
 async fn handle_dlm_reply(state: &State, msg: &grammers_client::update::Message) {
     let replied = match msg.get_reply().await {
         Ok(Some(m)) => m,
@@ -631,8 +1766,10 @@ async fn handle_dlm_reply(state: &State, msg: &grammers_client::update::Message)
         return;
     }
 
+
     let mut data: Vec<u8> = Vec::new();
     for attempt in 0..8 {
+
 
         let fresh = msg.get_reply().await.ok().flatten();
         let target = fresh.as_ref().unwrap_or(&replied);
@@ -662,6 +1799,7 @@ async fn handle_dlm_reply(state: &State, msg: &grammers_client::update::Message)
     }
     install_module(state, msg, &filename, data).await;
 }
+
 
 async fn install_module(
     state: &State,
@@ -743,14 +1881,21 @@ async fn install_module(
         return;
     }
     match state.modules.load(path.clone()).await {
-        Ok((cmds, index)) => {
+        Ok((cmds, index, ready_actions, has_watchers)) => {
             state.set_module_index(index);
-            let p = setting_prefix(state);
-            let list = cmds
-                .iter()
-                .map(|c| format!("{p}{c}"))
-                .collect::<Vec<_>>()
-                .join(", ");
+            state
+                .has_watchers
+                .store(has_watchers, std::sync::atomic::Ordering::Relaxed);
+            execute_actions(state, Some(msg), ready_actions).await;
+            let p = state.cfg.prefix.clone();
+            let list = if cmds.is_empty() {
+                "watcher/client_ready".to_string()
+            } else {
+                cmds.iter()
+                    .map(|c| format!("{p}{c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             if converted_from_py {
                 edit_html(state, msg, format!("{} <b>Модуль успешно сконвертирован из Python в Lua и загружен</b> <code>{}</code><b>:</b> <code>{}</code>", cem(5920515922505765329, "⚡️"), esc(&stem), esc(&list))).await;
             } else {
@@ -764,9 +1909,11 @@ async fn install_module(
     }
 }
 
+
 fn help_text(state: &State) -> String {
     let index = state.module_index.lock().unwrap().clone();
     let total = index.len() + 1 + BUILTIN_MODULES.len();
+
     let mut out = format!(
         "{} <b>{total} модулей доступно, 0 скрыто:</b>\n<blockquote>{} <code>Core</code>: ( ping | info | help | modules | unload | dlm | restart | setup | settings )",
         cem(5246701816518843050, "⭐"),
@@ -798,10 +1945,12 @@ async fn handle_command(state: &State, msg: grammers_client::update::Message) {
     let cmd = parts.next().unwrap_or("").to_lowercase();
     let args = parts.next().unwrap_or("").trim().to_string();
 
+
     if msg.date().as_second() < state.started_unix - 5 {
         debug!(cmd = %cmd, "ignoring stale command from catch-up");
         return;
     }
+
 
     {
         let now = Instant::now();
@@ -823,17 +1972,27 @@ async fn handle_command(state: &State, msg: grammers_client::update::Message) {
         times.push(now);
     }
     info!(cmd = %cmd, "handling command");
-    let p = state.cfg.prefix.clone();
+    let p = prefix.clone();
     match cmd.as_str() {
         "ping" => {
             let t0 = Instant::now();
             edit_html(state, &msg, format!("{} <b>𝙿𝚒𝚗𝚐:</b> <code>...</code>", cem(5920515922505765329, "⚡️"))).await;
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             *state.last_ping_ms.lock().unwrap() = Some(ms);
+            let placeholder = state
+                .modules
+                .placeholder("ping_emoji", serde_json::json!({"ping": ms}))
+                .await
+                .unwrap_or_default();
             edit_html(state, &msg,
                 format!(
-                    "{} <b>𝙿𝚒𝚗𝚐:</b> <code>{ms:.3} 𝚖𝚜</code>\n{} <b>𝚄𝚙𝚝𝚒𝚖𝚎:</b> <code>{}</code>",
+                    "{} <b>𝙿𝚒𝚗𝚐:</b> <code>{ms:.3} 𝚖𝚜</code>{}\n{} <b>𝚄𝚙𝚝𝚒𝚖𝚎:</b> <code>{}</code>",
                     cem(5920515922505765329, "⚡️"),
+                    if placeholder.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {placeholder}")
+                    },
                     cem(5900104897885376843, "🕓"),
                     fmt_uptime_hms(state.started.elapsed())
                 ),
@@ -841,6 +2000,7 @@ async fn handle_command(state: &State, msg: grammers_client::update::Message) {
             .await;
         }
         "info" => {
+
 
             let names = state.module_names();
             let mods = if names.is_empty() {
@@ -881,9 +2041,13 @@ async fn handle_command(state: &State, msg: grammers_client::update::Message) {
             if args.is_empty() {
                 edit_html(state, &msg, format!("{} <b>Вы должны указать аргументы</b>", cem(5210952531676504517, "🚫"))).await;
             } else if {
-                let (removed, index) = state.modules.unload(args.clone()).await;
+                let (removed, index, has_watchers) =
+                    state.modules.unload(args.clone()).await;
                 if removed {
                     state.set_module_index(index);
+                    state
+                        .has_watchers
+                        .store(has_watchers, std::sync::atomic::Ordering::Relaxed);
                 }
                 removed
             } {
@@ -903,11 +2067,7 @@ async fn handle_command(state: &State, msg: grammers_client::update::Message) {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if !passed {
-                edit_html(state, &msg, "⚠️ <b>Предупреждение LoaderRestrictor</b>
-Ты устанавливаешь сторонний модуль. Он получит полный доступ к твоему аккаунту и серверу и сможет делать всё то же, что ты сам в Telegram.
-<b>Ответственность за установленный модуль несёшь только ты.</b> Разработчики ElysRust не отвечают за то, что модуль натворит, если ты поставишь какую-то херню.
-Если понимаешь и принимаешь — подтверди: <code>.verify confirm</code>
-Спрашиваем один раз, дальше не будем.".into()).await;
+                edit_html(state, &msg, "⚠️ <b>Предупреждение LoaderRestrictor</b>\nТы устанавливаешь сторонний модуль. Он получит полный доступ к твоему аккаунту и серверу и сможет делать всё то же, что ты сам в Telegram.\n<b>Ответственность за установленный модуль несёшь только ты.</b> Разработчики ElysRust не отвечают за то, что модуль натворит, если ты поставишь какую-то херню.\nЕсли понимаешь и принимаешь — подтверди: <code>.verify confirm</code>\nСпрашиваем один раз, дальше не будем.".into()).await;
             } else if args.is_empty() {
 
                 handle_dlm_reply(state, &msg).await;
@@ -1081,27 +2241,10 @@ async fn handle_command(state: &State, msg: grammers_client::update::Message) {
         }
         _ => {
 
-            let replied = msg.get_reply().await.ok().flatten();
-            let ctx = CommandContext {
-                args: args.clone(),
-                chat_id: msg.peer_id().bot_api_dialog_id().unwrap_or(0),
-                sender_id: msg
-                    .sender_id()
-                    .and_then(|id| id.bot_api_dialog_id())
-                    .unwrap_or(0),
-                reply_text: replied
-                    .as_ref()
-                    .map(|m| m.text().to_string())
-                    .unwrap_or_default(),
-                reply_sender_id: replied
-                    .as_ref()
-                    .and_then(|m| m.sender_id())
-                    .and_then(|id| id.bot_api_dialog_id())
-                    .unwrap_or(0),
-            };
+            let ctx = build_command_context(&msg, args.clone()).await;
             if let Some((mod_name, result)) = state.modules.run(cmd.clone(), ctx).await {
                 match result {
-                    Ok(actions) => execute_actions(state, &msg, actions).await,
+                    Ok(actions) => execute_actions(state, Some(&msg), actions).await,
                     Err(e) => {
                         error!("module {mod_name} command {cmd} failed: {e}");
                         edit_html(state, &msg, format!("{} <b>Ошибка модуля</b> <code>{}</code><b>:</b> <code>{}</code>", cem(5210952531676504517, "🚫"), esc(&mod_name), esc(&e))).await
@@ -1174,15 +2317,35 @@ async fn run(cfg: Config, args: Vec<String>) -> Result<()> {
     let work_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let db_path = work_dir.join("db.json");
     std::fs::create_dir_all(&cfg.modules_dir).ok();
+
+
+
+    let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::unbounded_channel::<(
+        TgCall,
+        std::sync::mpsc::Sender<std::result::Result<serde_json::Value, String>>,
+    )>();
+    let bridge: modules::Bridge = Arc::new(move |call: TgCall| {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        bridge_tx
+            .send((call, reply_tx))
+            .map_err(|_| "telegram bridge is down".to_string())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(120))
+            .map_err(|_| "telegram bridge timed out (120s)".to_string())?
+    });
+    let (actions_tx, mut actions_rx) =
+        tokio::sync::mpsc::unbounded_channel::<Vec<Action>>();
     let host = Host {
         db_path: db_path.clone(),
         work_dir: work_dir.clone(),
+        bridge: Some(bridge),
     };
-    let (module_handle, initial_index, load_errors) =
-        spawn_module_thread(cfg.modules_dir.clone(), host);
+    let (module_handle, initial_index, load_errors, initial_watchers) =
+        spawn_module_thread(cfg.modules_dir.clone(), host, actions_tx);
     for err in load_errors {
         warn!("module load error: {err}");
     }
+
 
     let (self_peer_id, self_bare_id) = match client.get_me().await {
         Ok(me) => (Some(me.id()), me.id().bot_api_dialog_id()),
@@ -1211,19 +2374,46 @@ async fn run(cfg: Config, args: Vec<String>) -> Result<()> {
         cmd_times: Arc::new(std::sync::Mutex::new(Vec::new())),
         api_suspend_until: Arc::new(std::sync::Mutex::new(None)),
         self_bare_id,
-        ai_times: Arc::new(std::sync::Mutex::new(Vec::new())),
         infra: Arc::new(std::sync::Mutex::new(initial_infra)),
         infra_path,
         last_ping_ms: Arc::new(std::sync::Mutex::new(None)),
+        work_dir: work_dir.clone(),
+        has_watchers: Arc::new(std::sync::atomic::AtomicBool::new(initial_watchers)),
     };
+    {
+        let state1 = state.clone();
+        tokio::spawn(async move {
+            while let Some((call, reply)) = bridge_rx.recv().await {
+                let state = state1.clone();
+                tokio::spawn(async move {
+                    let result = tg_bridge(&state, call).await;
+                    let _ = reply.send(result);
+                });
+            }
+        });
+        let state2 = state.clone();
+        tokio::spawn(async move {
+            while let Some(actions) = actions_rx.recv().await {
+                execute_actions(&state2, None, actions).await;
+            }
+        });
+
+        let state3 = state.clone();
+        tokio::spawn(async move {
+            let actions = state3.modules.ready_all().await;
+            execute_actions(&state3, None, actions).await;
+        });
+    }
     warm_peers(&state).await;
     resume_farms(&state).await;
-    spawn_helper_bot(&state);
-    spawn_backup_loop(&state);
     ensure_base_settings(&state);
     spawn_helper_bot(&state);
     spawn_backup_loop(&state);
     {
+
+
+
+
         let infra = infra_of(&state);
         if infra.bot_token.is_none() || infra.forum_channel_id.is_none() {
             let state2 = state.clone();
@@ -1249,6 +2439,13 @@ async fn run(cfg: Config, args: Vec<String>) -> Result<()> {
         self_peer_id.is_some()
     );
 
+
+
+
+
+
+
+
     let mut updates = client
         .stream_updates(updates, UpdatesConfiguration { catch_up: true })
         .await
@@ -1260,13 +2457,26 @@ async fn run(cfg: Config, args: Vec<String>) -> Result<()> {
                 match update {
                     Ok(Update::NewMessage(message)) => {
 
+
+
                         let state = state.clone();
                         tokio::spawn(async move {
 
+
                             let is_self = Some(message.peer_id()) == self_peer_id;
-                            let is_command = (message.outgoing() || is_self)
+                            let _is_command = (message.outgoing() || is_self)
                                 && message.text().starts_with(&setting_prefix(&state));
-                            let _ = is_command;
+                            if state
+                                .has_watchers
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                                && message.date().as_second() >= state.started_unix - 5
+                            {
+                                let ctx = build_command_context(&message, String::new()).await;
+                                let actions = state.modules.watcher(ctx).await;
+                                if !actions.is_empty() {
+                                    execute_actions(&state, Some(&message), actions).await;
+                                }
+                            }
                             if message.outgoing() || is_self {
                                 let snippet: String =
                                     message.text().chars().take(20).collect();
@@ -1278,8 +2488,6 @@ async fn run(cfg: Config, args: Vec<String>) -> Result<()> {
                                     "update: NewMessage"
                                 );
                                 handle_command(&state, message).await;
-                            } else {
-                                debug!(outgoing = false, "update: NewMessage");
                             }
                         });
                     }

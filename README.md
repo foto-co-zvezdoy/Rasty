@@ -61,66 +61,102 @@ end)
 
 ### Lua API
 
-`ctx` is the command message:
+Modules have **full Hikka/Heroku-level access** to the account: the
+full Lua stdlib (`os`, `io`, `package`, `require`) plus a synchronous
+`tg.*` API backed by the grammers client. The LoaderRestrictor
+warning at `.dlm` time is the gate; after that a module can do
+anything the owner can do in Telegram. Only anti-hang guards remain
+(see limits below).
 
-- `ctx:edit(text)` / `ctx:reply(text)` — edit the command message /
-  send a new one. Markup supported: `<b>`, `<code>`, `<blockquote>`,
-  `<tg-emoji emoji-id="...">`.
-- `ctx:delete()` — delete the command message.
-- `ctx:args()` — text after the command.
-- `ctx:chat_id()` / `ctx:sender_id()` — Bot-API dialog ids.
+Registration:
 
-Globals:
+```lua
+command("hello", function(ctx) ... end)
+watcher(function(ctx) ... end)        -- every new message
+client_ready(function(ctx) ... end)   -- once at load
+```
 
-- `tg.send_message(chat_id, text)` — send a message to a chat id
-  (markup as above).
-- `tg.send_file(chat_id, path, caption)` — send a file from disk.
-  Only files inside the userbot working directory, max 20 MiB;
-  config/session/db files are refused with a Lua error.
-- `http.get(url)` / `http.post(url, body)` — returns the response
-  body as a string, or `nil, err`. 10s timeout, 1 MiB response limit.
-- `db.get(module, key)` / `db.set(module, key, value)` — persistent
-  JSON storage (`db.json` next to the binary, atomic writes,
-  chmod 600). Values: strings, numbers, booleans, tables.
-  Setting `nil` deletes the key.
+`ctx` is the command/watcher message: `edit/reply/delete/react`,
+`args/chat_id/sender_id/msg_id/text/date/outgoing/chat_type/
+sender_name`, reply info (`reply_text/reply_sender_id/reply_id/
+reply_has_media/reply_ttl/reply_file_ext`), `send_file/send_photo`,
+`forward_to`, `pin`, `download_media`. Markup: `<b>`, `<code>`,
+`<blockquote>`, `<tg-emoji emoji-id="...">`.
 
-`os`, `io`, `package`, `require`, `loadfile`, `dofile`, `debug` are
-removed from the module environment, so a downloaded module cannot
-shell out or read arbitrary files. See `modules/example.lua`.
+`tg.*` (chat/user args accept a numeric dialog id, `@username`, a
+bare username, or `"me"`):
+
+- Info/history: `me`, `resolve`, `user_info`, `chat_info`, `dialogs`,
+  `history(chat, limit, offset_id)`, `get_message(s)`,
+  `search(chat, query, limit)`, `search_global`, `participants`,
+  `pinned`. Messages are tables `{id, chat_id, sender_id,
+  sender_name, text, date, outgoing, reply_to_id, has_media,
+  media_type, ttl, file_ext, views, pinned}`.
+- Messages: `send_message`, `edit_message`, `delete_messages`,
+  `forward`, `react` (`""` removes), `pin/unpin/unpin_all`,
+  `mark_read`, `typing`.
+- Media: `send_file/send_photo(chat, path_or_url, caption, reply_to)`
+  (path inside the working dir, URL downloaded first; 20 MiB cap;
+  config/session/db files refused), `download_media` into
+  `downloads/`, `reupload_media`, `download_url`.
+- Inline bots: `inline(bot, query, chat)` returns result tables;
+  `inline_click(chat, result)` / `inline_send(chat, bot, query, i)`
+  sends one.
+- Moderation/account: `mute/unmute`, `ban/unban`, `kick`, `invite`,
+  `report_spam`, `block/unblock`, `join_chat`, `leave_chat`.
+- Background: `after(sec, fn)` / `every(sec, fn)` timers survive the
+  command (keep state in `db`), `cancel_timer(id)`,
+  `register_placeholder("ping_emoji", fn)`.
+- Helpers: `sleep`, `reverse`, `calc` (safe arithmetic), `calendar`,
+  `today`, `choice`, `randint`, `url_encode`, `uuid`, `now`,
+  `slice` (Python-style), `format` (`{}` placeholders), `figlet`,
+  `barcode_png` (Code128), `http_status`.
+
+Globals: `http.get/post/request` (10s timeout, 1 MiB response cap),
+`db.get/set` (persistent `db.json`, atomic writes, chmod 600),
+`log(text)`. See `modules/example.lua` for the full reference.
 
 ### Module safety limits
 
 A bad module cannot hang or crash the userbot:
 
-- **5 seconds** of Lua execution per command (and per module load),
-  enforced with an mlua instruction hook — an infinite loop is
-  interrupted with an error edited into the command message.
+- **5 seconds** of pure Lua execution per call (command, watcher,
+  ready, timer, load), enforced with an mlua instruction hook.
+  Time spent waiting on Telegram/HTTP/`tg.sleep` does not count.
 - **32 MiB** Lua memory limit per module state.
-- Lua errors and Rust panics inside a command are caught; the error
-  is reported in chat and logged, the process keeps running.
-- `http.get/post`: 10s timeout, 1 MiB response cap.
-  `tg.send_file`: 20 MiB cap, working-directory sandbox.
+- Lua errors and Rust panics inside a call are caught; the error is
+  reported in chat and logged, the process keeps running.
+- Per-call caps: history/search/participants/dialogs limits,
+  20 MiB send/download-by-URL, 50 MiB media download, 1 MiB HTTP
+  text responses. `debug` is unavailable (it could remove the
+  deadline hook).
 
-## `.dlm` and Python (Hikka/Heroku) modules — honest limits
+## `.dlm` and Python (Hikka/Heroku) modules
 
 `.dlm <url>`, or `.dlm` replied to a document, accepts:
 
-- `.lua` modules — syntax-checked, saved to `modules_dir`, loaded live;
-- simple `.py` Hikka/Heroku modules — translated to Lua **only** if
-  the module is a `*Mod` class with `*cmd` methods made of simple
-  statements: `message.edit/reply/delete`, `utils.answer`, string
-  variables and `+` concatenation, `args = utils.get_args_raw(...)` /
-  `utils.get_args(...)` (incl. `args[0]`), f-strings over known
-  variables, simple `requests.get/post` and `aiohttp` GET forms
-  (mapped to `http.get/post`), and `self.db.get/set` /
-  `self.config[...]` (mapped to `db.get/set`). On success the reply
-  says the module was converted from Python to Lua and loaded.
+- `.lua` modules — saved to `modules_dir`, loaded live;
+- `.py` Hikka/Heroku modules — translated to Lua (Python is never
+  executed) and loaded live. Mapped surface: `*cmd` commands and
+  `@loader.command()`, `watcher`, `client_ready`, placeholders
+  (`ping_emoji`), `message.edit/reply/delete/react/respond`,
+  `utils.answer/answer_file/get_args(_raw)`, reply media
+  (`download_media`, `forward_to`, ttl), `client.inline_query` +
+  result `.click()` / `.result.document`, `client.iter_messages`
+  (incl. `search=`), `iter_participants`, `get_messages`,
+  `get_entity`, `get_me`, `client.send_file/send_message`,
+  `strings`/`self.config` (db-backed), f-strings, simple control
+  flow, `requests`/`aiohttp`, `os.popen("curl ...")` mapped to
+  `http`, `pyfiglet` and `python-barcode` (built-in equivalents),
+  and raw TL `ReportSpam`/`Block`/`Unblock`/`JoinChannel`/
+  `LeaveChannel` requests.
 
-Everything else is rejected with a concrete reason in the reply:
-Telethon/hikkatl API calls, inline forms/buttons, media
-download/upload, watchers, lifecycle hooks, arbitrary imports,
-control flow or arbitrary expressions. No Python code is ever
-executed. Translated modules are saved as `.lua` in `modules_dir`
-and shown by `.modules`/`.help`; `.unload <name>` unloads dynamic
-modules too.
+Anything unmapped is rejected with the concrete line or library in
+the reply (e.g. an unknown third-party import, Hikka inline forms,
+`subprocess`, other raw TL calls). Translated modules are saved as
+`.lua` in `modules_dir` and shown by `.modules`/`.help`;
+`.unload <name>` unloads them (watchers/timers included).
 
+Known grammers 0.12 boundaries: no generic raw-TL invocation from
+Lua (only the mapped calls above), inline results are re-queried at
+click time, and there is no Hikka helper-bot inline-form system.

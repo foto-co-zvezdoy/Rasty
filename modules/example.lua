@@ -1,3 +1,4 @@
+
 command("hello", function(ctx)
   local args = ctx:args()
   local count = (db.get("example", "hello_count") or 0) + 1
