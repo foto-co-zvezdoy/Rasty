@@ -817,14 +817,14 @@ fn translate_assignment(
     let rhs = rhs.strip_prefix("await ").unwrap_or(rhs).trim();
 
     if rhs.starts_with("utils.get_args_raw(") {
-        env.vars.insert(var.to_string(), "ctx:args()".to_string());
-        return Ok((None, false));
+        env.vars.insert(var.to_string(), var.to_string());
+        return Ok((Some(format!("{var} = ctx:args()")), false));
     }
     
     if rhs.starts_with("utils.get_args(") {
         env.arg_lists.push(var.to_string());
-        env.vars.insert(var.to_string(), "ctx:args()".to_string());
-        return Ok((None, false));
+        env.vars.insert(var.to_string(), var.to_string());
+        return Ok((Some(format!("{var} = ctx:args()")), false));
     }
     
     if rhs.starts_with("message.text.split(") || rhs == "message.text" {
