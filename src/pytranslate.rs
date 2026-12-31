@@ -278,6 +278,12 @@ fn parse_py_string<'a>(s: &'a str, env: &Env) -> Result<(Vec<Seg>, &'a str)> {
         }
         match c {
             '\\' => match chars.next() {
+                Some((_, 'u')) => {
+                    let hex: String = chars.by_ref().take(4).map(|(_, c)| c).collect();
+                    if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                        cur.push(ch);
+                    }
+                }
                 Some((_, 'n')) => cur.push('\n'),
                 Some((_, 't')) => cur.push('\t'),
                 Some((_, 'r')) => cur.push('\r'),
@@ -374,10 +380,13 @@ fn parse_string_expr(s: &str, env: &Env) -> Result<String> {
                 && (part[1..].starts_with('"') || part[1..].starts_with('\'')))
         {
             let (segs, tail) = parse_py_string(part, env)?;
-            if !tail.trim().is_empty() {
+            if tail.trim() == "[::-1]" {
+                lua_parts.push(format!("tg.reverse({})", segs_to_lua(&segs)));
+            } else if !tail.trim().is_empty() {
                 anyhow::bail!("unsupported trailing code after string: `{}`", truncate(tail));
+            } else {
+                lua_parts.push(segs_to_lua(&segs));
             }
-            lua_parts.push(segs_to_lua(&segs));
         } else if let Some(inner) = part
             .strip_prefix("str(")
             .and_then(|p| p.strip_suffix(')'))
@@ -568,10 +577,26 @@ pub fn translate_py(source: &str) -> Result<Translated> {
                 body_lines.push((indent_of(bline), bt.to_string()));
                 i += 1;
             }
+            let mut declared: Vec<String> = Vec::new();
+            for (_, bt) in &body_lines {
+                if let Some(eq) = find_assignment(bt) {
+                    let lhs = bt[..eq].trim();
+                    if lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        && !lhs.is_empty()
+                        && !declared.iter().any(|d| d == lhs)
+                    {
+                        declared.push(lhs.to_string());
+                    }
+                }
+            }
+            env.declared = declared.clone();
             let mut pos = 0usize;
             let min_indent = body_lines.first().map(|(ind, _)| *ind).unwrap_or(def_indent + 1);
-            let (body_lua, saw_action) =
+            let (mut body_lua, saw_action) =
                 translate_block(&body_lines, &mut pos, min_indent, &mut env)?;
+            if !declared.is_empty() {
+                body_lua.insert(0, format!("local {}", declared.join(", ")));
+            }
             if !saw_action {
                 anyhow::bail!("command `{cmd}` has no supported action (edit/reply/answer/delete)");
             }
@@ -830,14 +855,14 @@ fn translate_assignment(
                 format!("(http.post(\"{}\", {body}) or \"\")", lua_escape(&url))
             };
             env.vars.insert(var.to_string(), var.to_string());
-            return Ok((Some(format!("local {var} = {lua_expr}")), false));
+            return Ok((Some(format!("{var} = {lua_expr}")), false));
         }
     }
     
     if rhs.ends_with(".text()") {
         if let Some(url_expr) = env.vars.get("__aiohttp_url").cloned() {
             env.vars.insert(var.to_string(), var.to_string());
-            return Ok((Some(format!("local {var} = ({url_expr} or \"\")")), false));
+            return Ok((Some(format!("{var} = ({url_expr} or \"\")")), false));
         }
         anyhow::bail!("`await ....text()` without a preceding aiohttp session.get is not supported");
     }
@@ -857,7 +882,7 @@ fn translate_assignment(
         env.vars.insert(var.to_string(), var.to_string());
         return Ok((
             Some(format!(
-                "local {var} = db.get(\"{}\", \"{}\") or {default}",
+                "{var} = db.get(\"{}\", \"{}\") or {default}",
                 lua_escape(&env.module_name),
                 lua_escape(&key)
             )),
@@ -868,7 +893,7 @@ fn translate_assignment(
     if rhs.starts_with("self.config[") {
         let lua = expr_to_lua(rhs, env)?;
         env.vars.insert(var.to_string(), var.to_string());
-        return Ok((Some(format!("local {var} = {lua}")), false));
+        return Ok((Some(format!("{var} = {lua}")), false));
     }
     
     if rhs.starts_with("message.get_reply_message(") {
@@ -882,7 +907,7 @@ fn translate_assignment(
         env.vars.insert(var.to_string(), var.to_string());
         return Ok((
             Some(format!(
-                "local {var} = tg.calc(tostring({lua})) or \"ошибка выражения\""
+                "{var} = tg.calc(tostring({lua})) or \"ошибка выражения\""
             )),
             false,
         ));
@@ -894,7 +919,7 @@ fn translate_assignment(
             env.vars.insert(var.to_string(), var.to_string());
             return Ok((
                 Some(format!(
-                    "local {var} = tg.calendar(tonumber({}) or 0, tonumber({}) or 0)",
+                    "{var} = tg.calendar(tonumber({}) or 0, tonumber({}) or 0)",
                     expr_to_lua(&args[0], env)?,
                     expr_to_lua(&args[1], env)?
                 )),
@@ -913,7 +938,7 @@ fn translate_assignment(
             env.vars.insert(var.to_string(), var.to_string());
             return Ok((
                 Some(format!(
-                    "local {var} = ({cond_lua}) and ({then_lua}) or ({else_lua})"
+                    "{var} = ({cond_lua}) and ({then_lua}) or ({else_lua})"
                 )),
                 false,
             ));
@@ -923,13 +948,13 @@ fn translate_assignment(
     if let Some(inner) = call_args(rhs, "int(") {
         let lua = expr_to_lua(inner.trim(), env)?;
         env.vars.insert(var.to_string(), var.to_string());
-        return Ok((Some(format!("local {var} = tonumber({lua}) or 0")), false));
+        return Ok((Some(format!("{var} = tonumber({lua}) or 0")), false));
     }
     
     let expr = parse_string_expr(rhs, env)
         .map_err(|e| anyhow!("unsupported assignment `{var} = ...`: {e:#}"))?;
     env.vars.insert(var.to_string(), var.to_string());
-    Ok((Some(format!("local {var} = {expr}")), false))
+    Ok((Some(format!("{var} = {expr}")), false))
 }
 
 fn translate_condition(cond: &str, env: &Env) -> Result<String> {
