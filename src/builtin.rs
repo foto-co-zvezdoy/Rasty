@@ -2,11 +2,11 @@ const BUILTIN_MODULES: &[(&str, &str)] = &[
     ("AutoFarm", "autofarm"),
     ("DeleteAllSms", "deleteallsms"),
     ("Stats", "stats"),
-    ("ElysBackup", "backupdb | backupmods | backupall | set_backup_period"),
+    ("RastyBackup", "backupdb | backupmods | backupall | set_backup_period"),
     ("Updater", "update | rollback"),
-    ("ElysSecurity", "security | ownerlist | verify"),
+    ("RastySecurity", "security | ownerlist | verify"),
     ("APIRatelimiter", "api_fw_protection | suspend_api_protect"),
-    ("ElysSetup", "setup | settings"),
+    ("RastySetup", "setup | settings"),
 ];
 
 fn db_read(state: &State) -> serde_json::Value {
@@ -271,7 +271,7 @@ async fn run_setup(state: &State) -> Result<String, String> {
     if text.to_lowercase().contains("too many") || text.to_lowercase().contains("limit") || text.to_lowercase().contains("more than 20 bots") || text.to_lowercase().contains("can't add more") {
         return Err(format!("BotFather отказал (лимит ботов?): {}", text.chars().take(200).collect::<String>()));
     }
-    send("ElysRust Helper".to_string()).await?;
+    send("Rasty Helper".to_string()).await?;
     let (id, _text) = botfather_wait_reply(state, father_ref, last_id, 60)
         .await
         .ok_or("BotFather не ответил на имя бота")?;
@@ -280,7 +280,7 @@ async fn run_setup(state: &State) -> Result<String, String> {
     let mut bot_username = String::new();
     for _attempt in 0..6 {
         let suffix = rand_range(100000, 999999);
-        bot_username = format!("elysrust_{suffix}_bot");
+        bot_username = format!("rasty_{suffix}_bot");
         send(bot_username.clone()).await?;
         let (id, text) = botfather_wait_reply(state, father_ref, last_id, 60)
             .await
@@ -314,8 +314,8 @@ async fn run_setup(state: &State) -> Result<String, String> {
             megagroup: true,
             for_import: false,
             forum: true,
-            title: "ElysRust".to_string(),
-            about: "ElysRust: бэкапы и служебные сообщения юзербота".to_string(),
+            title: "Rasty".to_string(),
+            about: "Rasty: бэкапы и служебные сообщения юзербота".to_string(),
             geo_point: None,
             address: None,
             ttl_period: None,
@@ -410,7 +410,7 @@ async fn run_setup(state: &State) -> Result<String, String> {
                 title_noanimate: false,
                 id: fid,
                 title: tl::types::TextWithEntities {
-                    text: "ElysRust".to_string(),
+                    text: "Rasty".to_string(),
                     entities: vec![],
                 }.into(),
                 emoticon: None,
@@ -443,7 +443,7 @@ async fn run_setup(state: &State) -> Result<String, String> {
     save_infra(state);
     info!(bot = %bot_username, forum = forum_id, "own infrastructure created");
     Ok(format!(
-        "Созданы: бот @{}, форум ElysRust (id {}), топик Backups ({}), папка ElysRust ({}). Бэкапы и инлайн-кнопки теперь через своего бота и свой форум.",
+        "Созданы: бот @{}, форум Rasty (id {}), топик Backups ({}), папка Rasty ({}). Бэкапы и инлайн-кнопки теперь через своего бота и свой форум.",
         bot_username,
         forum_id,
         topic_id.map(|t| t.to_string()).unwrap_or_else(|| "—".into()),
@@ -957,7 +957,7 @@ fn date_stamp() -> String {
     format!("{d:02}-{m:02}-{y}-{:02}-{:02}", tod / 3600, (tod % 3600) / 60)
 }
 fn bot_api_send_document(token: &str, chat_id: i64, topic: Option<i64>, filename: &str, data: &[u8], caption: &str) -> Result<i64, String> {
-    let boundary = "----elysrustboundary7MA4YWxkTrZu0gW";
+    let boundary = "----rastyboundary7MA4YWxkTrZu0gW";
     let mut body: Vec<u8> = Vec::new();
     let mut field = |body: &mut Vec<u8>, name: &str, value: &str| {
         body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
@@ -1004,7 +1004,7 @@ fn backup_payload(state: &State, kind: &str) -> (String, Vec<u8>) {
         "db" => (format!("db-backup-{stamp}.json"), db_bytes),
         "mods" => (format!("mods-{stamp}.zip"), mods_zip),
         _ => (
-            format!("elys-{stamp}.backup"),
+            format!("rasty-{stamp}.backup"),
             zip_stored(&[("db.json".into(), db_bytes), ("mods.zip".into(), mods_zip)]),
         ),
     }
@@ -1016,7 +1016,7 @@ async fn do_backup(state: &State, kind: &str) -> Result<String, String> {
     let (filename, data) = backup_payload(state, kind);
     let chat_id = -1000000000000i64 - channel;
     let topic = infra.backup_topic_id;
-    let caption = "💾 ElysRust backup. Внутри db.json (настройки и ключи модулей) и модули — не передавай никому.";
+    let caption = "💾 Rasty backup. Внутри db.json (настройки и ключи модулей) и модули — не передавай никому.";
     let mid = tokio::task::spawn_blocking(move || {
         bot_api_send_document(&token, chat_id, topic, &filename, &data, caption)
     })
@@ -1153,15 +1153,15 @@ fn bot_api_post(token: &str, method: &str, body: serde_json::Value) {
 }
 fn helper_menu() -> serde_json::Value {
     serde_json::json!({"inline_keyboard": [
-        [{"text": "📊 Статус", "callback_data": "elys/status"}, {"text": "🧩 Модули", "callback_data": "elys/modules"}],
-        [{"text": "💾 Бэкап сейчас", "callback_data": "elys/backup"}, {"text": "🔄 Перезапуск", "callback_data": "elys/restart"}],
-        [{"text": "❓ Помощь", "callback_data": "elys/help"}]
+        [{"text": "📊 Статус", "callback_data": "rasty/status"}, {"text": "🧩 Модули", "callback_data": "rasty/modules"}],
+        [{"text": "💾 Бэкап сейчас", "callback_data": "rasty/backup"}, {"text": "🔄 Перезапуск", "callback_data": "rasty/restart"}],
+        [{"text": "❓ Помощь", "callback_data": "rasty/help"}]
     ]})
 }
 fn helper_status_text(state: &State) -> String {
     let infra = infra_of(state);
     format!(
-        "📊 ElysRust {VERSION}\nRAM: {:.1} MB\nUptime: {}\nМодулей Lua: {}\nБот: @{}\nФорум бэкапов: {}\nАвто-бэкап: {}",
+        "📊 Rasty {VERSION}\nRAM: {:.1} MB\nUptime: {}\nМодулей Lua: {}\nБот: @{}\nФорум бэкапов: {}\nАвто-бэкап: {}",
         rss_mb(),
         fmt_uptime_hms(state.started.elapsed()),
         state.module_names().len(),
@@ -1183,7 +1183,7 @@ fn helper_bot_handle(state: &State, token: &str, upd: &serde_json::Value) {
             if text.starts_with("/start") {
                 bot_api_post(token, "sendMessage", serde_json::json!({
                     "chat_id": chat,
-                    "text": "Привет! Я бот-помощник ElysRust. Управление юзерботом доступно только владельцу."
+                    "text": "Привет! Я бот-помощник Rasty. Управление юзерботом доступно только владельцу."
                 }));
             }
             return;
@@ -1192,7 +1192,7 @@ fn helper_bot_handle(state: &State, token: &str, upd: &serde_json::Value) {
             "/start" | "/help" | "/menu" => {
                 bot_api_post(token, "sendMessage", serde_json::json!({
                     "chat_id": chat,
-                    "text": "⚡️ ElysRust helper\nУправление юзерботом кнопками ниже. Команды в чатах пишутся с префиксом . : .ping .info .help .modules .autofarm .stats .backupall .settings",
+                    "text": "⚡️ Rasty helper\nУправление юзерботом кнопками ниже. Команды в чатах пишутся с префиксом . : .ping .info .help .modules .autofarm .stats .backupall .settings",
                     "reply_markup": helper_menu()
                 }));
             }
@@ -1216,8 +1216,8 @@ fn helper_bot_handle(state: &State, token: &str, upd: &serde_json::Value) {
         bot_api_post(token, "answerCallbackQuery", serde_json::json!({"callback_query_id": id}));
         let data = cq.get("data").and_then(|x| x.as_str()).unwrap_or("");
         let text = match data {
-            "elys/status" | "elys/profile" => helper_status_text(state),
-            "elys/modules" => {
+            "rasty/status" | "rasty/profile" => helper_status_text(state),
+            "rasty/modules" => {
                 let mut out = String::from("🧩 Вшитые модули:\n");
                 for (name, cmds) in BUILTIN_MODULES {
                     out.push_str(&format!("• {name}: {cmds}\n"));
@@ -1226,12 +1226,12 @@ fn helper_bot_handle(state: &State, token: &str, upd: &serde_json::Value) {
                 out.push_str(&format!("Lua-модули: {}", if lua.is_empty() { "нет".into() } else { lua.join(", ") }));
                 out
             }
-            "elys/backup" => {
+            "rasty/backup" => {
                 let infra = infra_of(state);
                 match (infra.bot_token.clone(), infra.forum_channel_id) {
                     (Some(tok), Some(channel)) => {
                         let (filename, payload) = backup_payload(state, "all");
-                        match bot_api_send_document(&tok, -1000000000000i64 - channel, infra.backup_topic_id, &filename, &payload, "💾 ElysRust backup (вручную из меню бота)") {
+                        match bot_api_send_document(&tok, -1000000000000i64 - channel, infra.backup_topic_id, &filename, &payload, "💾 Rasty backup (вручную из меню бота)") {
                             Ok(mid) => {
                                 db_set(state, "backup", "last_backup", serde_json::json!(now_unix()));
                                 format!("✅ Бэкап отправлен в форум: https://t.me/c/{}/{}", channel, mid)
@@ -1242,7 +1242,7 @@ fn helper_bot_handle(state: &State, token: &str, upd: &serde_json::Value) {
                     _ => "❌ Форум не настроен: выполни .setup в юзерботе".to_string(),
                 }
             }
-            "elys/restart" => {
+            "rasty/restart" => {
                 let args: Vec<String> = state.args.iter().skip(1).cloned().collect();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_secs(2));
@@ -1251,7 +1251,7 @@ fn helper_bot_handle(state: &State, token: &str, upd: &serde_json::Value) {
                         let _ = std::process::Command::new(&exe).args(&args).exec();
                     }
                 });
-                "🔄 Перезапуск ElysRust...".to_string()
+                "🔄 Перезапуск Rasty...".to_string()
             }
             _ => "⚡️ Команды: .ping .info .help .modules .dlm .autofarm .stats .backupall .settings .setup".to_string(),
         };
@@ -1271,15 +1271,15 @@ fn helper_bot_handle(state: &State, token: &str, upd: &serde_json::Value) {
             "inline_query_id": id, "cache_time": 0, "is_personal": true,
             "results": [
                 {
-                    "type": "article", "id": "status", "title": "ElysRust статус",
+                    "type": "article", "id": "status", "title": "Rasty статус",
                     "description": "RAM, uptime, модули",
                     "input_message_content": {"message_text": helper_status_text(state)},
                     "reply_markup": helper_menu()
                 },
                 {
-                    "type": "article", "id": "help", "title": "ElysRust help",
+                    "type": "article", "id": "help", "title": "Rasty help",
                     "description": "Команды юзербота",
-                    "input_message_content": {"message_text": "⚡️ ElysRust: .ping .info .help .modules .autofarm .stats .backupall .settings"},
+                    "input_message_content": {"message_text": "⚡️ Rasty: .ping .info .help .modules .autofarm .stats .backupall .settings"},
                     "reply_markup": helper_menu()
                 }
             ]

@@ -6,7 +6,7 @@ command("hello", function(ctx)
   if args ~= "" then
     ctx:edit("Hello, <b>" .. args .. "</b>! (вызов №" .. count .. ")")
   else
-    ctx:edit("Hello from ElysRust (Lua module)! chat_id=<code>"
+    ctx:edit("Hello from Rasty (Lua module)! chat_id=<code>"
       .. ctx:chat_id() .. "</code>, вызов №" .. count)
   end
 end)

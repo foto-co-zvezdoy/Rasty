@@ -260,9 +260,9 @@ impl ModuleHandle {
 
 fn print_help() {
     println!(
-        "elys-rust {VERSION} — modular Telegram userbot (Rust, grammers)\n\
+        "rasty {VERSION} — modular Telegram userbot (Rust, grammers)\n\
          \n\
-         USAGE:\n    elys-rust [--config <path>]\n    elys-rust --help | --version\n\
+         USAGE:\n    rasty [--config <path>]\n    rasty --help | --version\n\
          \n\
          Config defaults to ./config.toml (see config.example.toml).\n\
          Commands are typed in Telegram with the configured prefix (default '.'):\n\
@@ -2017,7 +2017,7 @@ async fn handle_command(state: &State, msg: grammers_client::update::Message) {
             let t0 = Instant::now();
             edit_html(state, &msg,
                 format!(
-                    "<code>ElysRust {VERSION}</code>\n━━━━━━━━━━━━━━━━━━━\nHost: <code>VDS</code>\nOS: <code>{}</code>\nLoad: <code>{:.2}%</code>\nRAM: <code>{:.1} MB</code>\nUptime: <code>{}</code>\nPing: <code>{ping}</code>\nModules: <code>{}</code>\n━━━━━━━━━━━━━━━━━━━",
+                    "<code>Rasty {VERSION}</code>\n━━━━━━━━━━━━━━━━━━━\nHost: <code>VDS</code>\nOS: <code>{}</code>\nLoad: <code>{:.2}%</code>\nRAM: <code>{:.1} MB</code>\nUptime: <code>{}</code>\nPing: <code>{ping}</code>\nModules: <code>{}</code>\n━━━━━━━━━━━━━━━━━━━",
                     esc(&os_name()),
                     load_pct(),
                     rss_mb(),
@@ -2067,7 +2067,7 @@ async fn handle_command(state: &State, msg: grammers_client::update::Message) {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if !passed {
-                edit_html(state, &msg, "⚠️ <b>Предупреждение LoaderRestrictor</b>\nТы устанавливаешь сторонний модуль. Он получит полный доступ к твоему аккаунту и серверу и сможет делать всё то же, что ты сам в Telegram.\n<b>Ответственность за установленный модуль несёшь только ты.</b> Разработчики ElysRust не отвечают за то, что модуль натворит, если ты поставишь какую-то херню.\nЕсли понимаешь и принимаешь — подтверди: <code>.verify confirm</code>\nСпрашиваем один раз, дальше не будем.".into()).await;
+                edit_html(state, &msg, "⚠️ <b>Предупреждение LoaderRestrictor</b>\nТы устанавливаешь сторонний модуль. Он получит полный доступ к твоему аккаунту и серверу и сможет делать всё то же, что ты сам в Telegram.\n<b>Ответственность за установленный модуль несёшь только ты.</b> Разработчики Rasty не отвечают за то, что модуль натворит, если ты поставишь какую-то херню.\nЕсли понимаешь и принимаешь — подтверди: <code>.verify confirm</code>\nСпрашиваем один раз, дальше не будем.".into()).await;
             } else if args.is_empty() {
 
                 handle_dlm_reply(state, &msg).await;
@@ -2076,7 +2076,7 @@ async fn handle_command(state: &State, msg: grammers_client::update::Message) {
             }
         }
         "restart" => {
-            edit_html(state, &msg, "🔄 <b>Перезапуск ElysRust...</b>".into()).await;
+            edit_html(state, &msg, "🔄 <b>Перезапуск Rasty...</b>".into()).await;
             let exe = match std::env::current_exe() {
                 Ok(e) => e,
                 Err(e) => {
@@ -2128,7 +2128,7 @@ async fn handle_command(state: &State, msg: grammers_client::update::Message) {
                     let infra = infra_of(state);
                     let period = db_get(state, "backup", "period").and_then(|v| v.as_i64()).unwrap_or(0);
                     edit_html(state, &msg, format!(
-                        "⚙️ <b>Настройки ElysRust</b>\nПрефикс: <code>{}</code> (<code>.settings prefix .</code>)\nЗащита: команды только владельца, чужие игнорируются\nRate limit: <code>{} команд/мин</code>, защита {} (<code>.settings rate 30</code>, <code>.api_fw_protection</code>)\nАвто-бэкап: <code>{}</code> (<code>.settings backup 24</code>)\nСвой бот: <code>{}</code>\nФорум бэкапов: <code>{}</code>\nПапка: <code>{}</code>\nНастройка своей инфраструктуры: <code>.setup</code>",
+                        "⚙️ <b>Настройки Rasty</b>\nПрефикс: <code>{}</code> (<code>.settings prefix .</code>)\nЗащита: команды только владельца, чужие игнорируются\nRate limit: <code>{} команд/мин</code>, защита {} (<code>.settings rate 30</code>, <code>.api_fw_protection</code>)\nАвто-бэкап: <code>{}</code> (<code>.settings backup 24</code>)\nСвой бот: <code>{}</code>\nФорум бэкапов: <code>{}</code>\nПапка: <code>{}</code>\nНастройка своей инфраструктуры: <code>.setup</code>",
                         esc(&setting_prefix(state)),
                         setting_rate_limit(state),
                         if db_get(state, "api_protection", "enabled").and_then(|v| v.as_bool()).unwrap_or(true) { "включена" } else { "выключена" },
@@ -2174,7 +2174,7 @@ async fn handle_command(state: &State, msg: grammers_client::update::Message) {
             }
         }
         "update" => {
-            let sha = option_env!("ELYS_GIT_SHA").unwrap_or("unknown");
+            let sha = option_env!("RASTY_GIT_SHA").unwrap_or("unknown");
             if args.trim() == "apply" {
                 let exe = std::env::current_exe().unwrap_or_default();
                 let new = exe.with_extension("new");
@@ -2191,10 +2191,10 @@ async fn handle_command(state: &State, msg: grammers_client::update::Message) {
                         Err(e) => edit_html(state, &msg, format!("❌ <b>Не удалось применить:</b> <code>{}</code>", esc(&e.to_string()))).await,
                     }
                 } else {
-                    edit_html(state, &msg, "ℹ️ <b>Рядом с бинарником нет elys-rust.new.</b> Сборка приватная (Actions-артефакт ветки elys-rust), авто-скачивание требует GitHub-токен — его в конфиг не тащим. Положи новый бинарник как <code>elys-rust.new</code> и запусти <code>.update apply</code>.".into()).await;
+                    edit_html(state, &msg, "ℹ️ <b>Рядом с бинарником нет rasty.new.</b> Сборка приватная (Actions-артефакт ветки rasty), авто-скачивание требует GitHub-токен — его в конфиг не тащим. Положи новый бинарник как <code>rasty.new</code> и запусти <code>.update apply</code>.".into()).await;
                 }
             } else {
-                edit_html(state, &msg, format!("⚡️ <b>ElysRust {VERSION}</b>\nКоммит сборки: <code>{}</code>\nПроверка новой версии: приватная ветка <code>elys-rust</code> в tgai, артефакт Actions. Применение: <code>.update apply</code> (нужен elys-rust.new рядом), откат: <code>.rollback</code>.", esc(&sha.chars().take(10).collect::<String>()))).await;
+                edit_html(state, &msg, format!("⚡️ <b>Rasty {VERSION}</b>\nКоммит сборки: <code>{}</code>\nПроверка новой версии: приватная ветка <code>rasty</code> в tgai, артефакт Actions. Применение: <code>.update apply</code> (нужен rasty.new рядом), откат: <code>.rollback</code>.", esc(&sha.chars().take(10).collect::<String>()))).await;
             }
         }
         "rollback" => {
@@ -2213,12 +2213,12 @@ async fn handle_command(state: &State, msg: grammers_client::update::Message) {
                     Err(e) => edit_html(state, &msg, format!("❌ <b>Откат не удался:</b> <code>{}</code>", esc(&e.to_string()))).await,
                 }
             } else {
-                edit_html(state, &msg, "ℹ️ <b>elys-rust.bak не найден.</b>".into()).await;
+                edit_html(state, &msg, "ℹ️ <b>rasty.bak не найден.</b>".into()).await;
             }
         }
         "security" | "ownerlist" => {
             let owner = state.cfg.owner_id.or(state.self_bare_id).unwrap_or(0);
-            edit_html(state, &msg, format!("🛡 <b>ElysSecurity:</b> команды выполняет только владелец <code>{owner}</code> (свои исходящие сообщения). Чужие команды игнорируются, sudo/публичных прав нет — как bounding_mask=OWNER в оригинале. Бот-помощник и инлайн — тоже только владелец.")).await;
+            edit_html(state, &msg, format!("🛡 <b>RastySecurity:</b> команды выполняет только владелец <code>{owner}</code> (свои исходящие сообщения). Чужие команды игнорируются, sudo/публичных прав нет — как bounding_mask=OWNER в оригинале. Бот-помощник и инлайн — тоже только владелец.")).await;
         }
         "verify" | "quiz" => {
             if args.trim() == "confirm" {
@@ -2428,12 +2428,12 @@ async fn run(cfg: Config, args: Vec<String>) -> Result<()> {
             db_set(&state, "settings", "welcomed", serde_json::json!(true));
             if let Some(self_id) = self_peer_id {
                 let peer = resolve_peer_ref(&state, self_id, None).await;
-                let _ = client.send_message(peer, input_html("⚡️ <b>ElysRust подключён.</b>\nБазовые настройки как в Elys: префикс <code>.</code>, команды только владельца, rate limit 30/мин, авто-бэкап каждые 24 ч в свой форум.\nСвоя инфраструктура (бот, форум, папка): <code>.setup</code>\nНастройки: <code>.settings</code> · Помощь: <code>.help</code>")).await;
+                let _ = client.send_message(peer, input_html("⚡️ <b>Rasty подключён.</b>\nБазовые настройки как в Rasty: префикс <code>.</code>, команды только владельца, rate limit 30/мин, авто-бэкап каждые 24 ч в свой форум.\nСвоя инфраструктура (бот, форум, папка): <code>.setup</code>\nНастройки: <code>.settings</code> · Помощь: <code>.help</code>")).await;
             }
         }
     }
     info!(
-        "ElysRust {VERSION} ready, modules={}, prefix={:?}, self_known={}",
+        "Rasty {VERSION} ready, modules={}, prefix={:?}, self_known={}",
         serde_json::json!(state.module_names()),
         state.cfg.prefix,
         self_peer_id.is_some()
@@ -2516,7 +2516,7 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("elys-rust {VERSION}");
+        println!("rasty {VERSION}");
         return;
     }
     let mut config_path = PathBuf::from("config.toml");
@@ -2536,13 +2536,13 @@ fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "elys_rust=info".into()),
+                .unwrap_or_else(|_| "rasty=info".into()),
         )
         .init();
     let cfg = match Config::load(&config_path) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("elys-rust: {e:#}");
+            eprintln!("rasty: {e:#}");
             std::process::exit(2);
         }
     };
@@ -2552,7 +2552,7 @@ fn main() {
         .build()
         .expect("tokio runtime");
     if let Err(e) = runtime.block_on(run(cfg, args)) {
-        eprintln!("elys-rust: {e:#}");
+        eprintln!("rasty: {e:#}");
         std::process::exit(1);
     }
 }

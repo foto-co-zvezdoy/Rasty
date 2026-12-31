@@ -1082,7 +1082,7 @@ fn install_host_api(
     {
         let f = lua
             .create_function(|_, text: String| {
-                tracing::info!(target: "elys_rust::lua", "module log: {text}");
+                tracing::info!(target: "rasty::lua", "module log: {text}");
                 Ok(())
             })
             .map_err(|e| anyhow!("log: {e}"))?;
@@ -2101,7 +2101,7 @@ mod tests {
 
     #[test]
     fn barcode_png_header() {
-        let dir = std::env::temp_dir().join("elys-barcode-test");
+        let dir = std::env::temp_dir().join("rasty-barcode-test");
         std::fs::create_dir_all(&dir).unwrap();
         let host = Host {
             work_dir: dir.clone(),
@@ -2125,7 +2125,7 @@ mod tests {
 
     #[test]
     fn watcher_only_module_loads() {
-        let dir = std::env::temp_dir().join("elys-watcher-test");
+        let dir = std::env::temp_dir().join("rasty-watcher-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("watchonly.lua");
         std::fs::write(

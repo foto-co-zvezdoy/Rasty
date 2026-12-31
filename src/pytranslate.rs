@@ -814,7 +814,7 @@ pub fn translate_py(source: &str) -> Result<Translated> {
             }
         }
         if ok {
-            source_owned = source.replace("eval(", "__elys_calc__(");
+            source_owned = source.replace("eval(", "__rasty_calc__(");
             &source_owned
         } else {
             source
@@ -833,7 +833,7 @@ pub fn translate_py(source: &str) -> Result<Translated> {
         if t.starts_with("import ") || t.starts_with("from ") {
             if !import_allowed(t) {
                 anyhow::bail!(
-                    "unsupported import: `{}` (library is not available in ElysRust)",
+                    "unsupported import: `{}` (library is not available in Rasty)",
                     truncate(t)
                 );
             }
@@ -1112,7 +1112,7 @@ pub fn translate_py(source: &str) -> Result<Translated> {
             "no *cmd command, watcher or client_ready found — not a Hikka/Heroku module"
         );
     }
-    let mut lua = String::from("-- translated from a Hikka/Heroku .py module by ElysRust\n");
+    let mut lua = String::from("-- translated from a Hikka/Heroku .py module by Rasty\n");
     if let Some(name) = &module_name {
         lua.push_str(&format!("-- module: {name}\n"));
     }
@@ -2133,7 +2133,7 @@ fn translate_assignment(
         return Ok((None, false));
     }
 
-    if let Some(inner) = call_args(rhs, "__elys_calc__(") {
+    if let Some(inner) = call_args(rhs, "__rasty_calc__(") {
         let lua = expr_to_lua(inner.trim(), env)?;
         env.vars.insert(var.to_string(), var.to_string());
         return Ok((

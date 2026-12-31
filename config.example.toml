@@ -1,5 +1,5 @@
 api_id = 0
 api_hash = ""
-session_path = "elys-rust.session"
+session_path = "rasty.session"
 prefix = "."
 modules_dir = "modules"

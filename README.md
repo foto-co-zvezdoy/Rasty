@@ -1,12 +1,12 @@
 Устали от того что ваш аккаунт постоянно трогает вонючий питон?  
-Представляем Elys-Rust модульный юзербот на раст.  
+Представляем Rasty модульный юзербот на раст.  
 "Сто процентов не вайбкод"  
 Чистый раст без утечек памяти и максимальная скорость.  
 Поддержка питон модулей через конвертацию в Lua. Потому что зачем просто если можно больно?
 
-# ElysRust
+# Rasty
 
-Modular Telegram userbot in Rust, inspired by Elys/Hikka/Heroku.
+Modular Telegram userbot in Rust, inspired by Rasty/Hikka/Heroku.
 **Status: WIP.**
 
 Stack: `grammers-client` / `grammers-session` / `grammers-mtsender`
@@ -25,12 +25,12 @@ Locally: `cargo build --release`.
 ## Run
 
 Copy `config.example.toml` to `config.toml`, fill `api_id` / `api_hash`
-(from my.telegram.org), then `./elys-rust`. On first run it asks for the
+(from my.telegram.org), then `./rasty`. On first run it asks for the
 phone number and login code in the terminal. The grammers session is
 stored in a SQLite file (`session_path`, chmod 600) and persisted
 transactionally on every change.
 
-`./elys-rust --help` / `--version` work without config and network.
+`./rasty --help` / `--version` work without config and network.
 
 ## Commands (own outgoing messages, prefix from config, default `.`)
 
@@ -42,7 +42,7 @@ transactionally on every change.
 - `.dlm <url>` — download and load a module (see below)
 - `.dlm` as a reply to a `.lua`/`.py` document — load that file
 - `.restart` — re-exec the process
-- `.setup` — create own infrastructure like Elys: helper bot via
+- `.setup` — create own infrastructure like Rasty: helper bot via
   BotFather, backup forum with a Backups topic, bot as admin, and a
   Telegram folder. Runs automatically on first start when no helper
   bot/forum is configured; backups and inline buttons then go

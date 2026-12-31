@@ -24,7 +24,7 @@ pub struct Config {
 }
 
 fn default_session() -> PathBuf {
-    PathBuf::from("elys-rust.session")
+    PathBuf::from("rasty.session")
 }
 fn default_prefix() -> String {
     ".".to_string()
