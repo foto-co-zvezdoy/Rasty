@@ -392,6 +392,7 @@ async fn run_setup(state: &State) -> Result<String, String> {
             .iter()
             .filter_map(|f| match f {
                 tl::enums::DialogFilter::Filter(d) => Some(d.id),
+                tl::enums::DialogFilter::Chatlist(d) => Some(d.id),
                 _ => None,
             })
             .collect();
