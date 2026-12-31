@@ -123,6 +123,7 @@ struct Env {
     arg_lists: Vec<String>,
     
     reply_vars: Vec<String>,
+    declared: Vec<String>,
     module_name: String,
 }
 
