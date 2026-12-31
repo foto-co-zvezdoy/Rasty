@@ -663,6 +663,13 @@ fn parse_aiohttp_get(bt: &str) -> Option<String> {
 }
 
 fn translate_statement(bt: &str, env: &mut Env) -> Result<(Option<String>, bool)> {
+    let bt_owned;
+    let bt = if bt.contains("event.") {
+        bt_owned = bt.replace("event.", "message.");
+        &bt_owned
+    } else {
+        bt
+    };
     
     if let Some(rest) = bt.strip_prefix("return ") {
         let (line, action) = translate_statement(rest.trim(), env)?;
