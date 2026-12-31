@@ -268,7 +268,7 @@ async fn run_setup(state: &State) -> Result<String, String> {
         .await
         .ok_or("BotFather не ответил на /newbot")?;
     last_id = id;
-    if text.to_lowercase().contains("too many") || text.to_lowercase().contains("limit") {
+    if text.to_lowercase().contains("too many") || text.to_lowercase().contains("limit") || text.to_lowercase().contains("more than 20 bots") || text.to_lowercase().contains("can't add more") {
         return Err(format!("BotFather отказал (лимит ботов?): {}", text.chars().take(200).collect::<String>()));
     }
     send("ElysRust Helper".to_string()).await?;
@@ -291,7 +291,7 @@ async fn run_setup(state: &State) -> Result<String, String> {
             break;
         }
         let low = text.to_lowercase();
-        if low.contains("too many") || low.contains("limit") {
+        if low.contains("too many") || low.contains("limit") || low.contains("more than 20 bots") {
             return Err(format!("BotFather отказал (лимит ботов?): {}", text.chars().take(200).collect::<String>()));
         }
     }
@@ -1028,15 +1028,9 @@ async fn do_backup(state: &State, kind: &str) -> Result<String, String> {
     })
 }
 fn spawn_backup_loop(state: &State) {
-    if state.cfg.bot_token.is_none() || state.cfg.forum_channel_id.is_none() {
-        return;
-    }
-
+    let state = state.clone();
     let db_path = state.db_path.clone();
     let modules_dir = state.cfg.modules_dir.clone();
-    let token = state.cfg.bot_token.clone().unwrap();
-    let channel = state.cfg.forum_channel_id.unwrap();
-    let topic = state.cfg.backup_topic_id;
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;

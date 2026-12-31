@@ -745,7 +745,7 @@ async fn install_module(
     match state.modules.load(path.clone()).await {
         Ok((cmds, index)) => {
             state.set_module_index(index);
-            let p = prefix.clone();
+            let p = setting_prefix(state);
             let list = cmds
                 .iter()
                 .map(|c| format!("{p}{c}"))
