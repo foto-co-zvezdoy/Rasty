@@ -588,7 +588,7 @@ pub fn translate_py(source: &str) -> Result<Translated> {
         }
         if t.starts_with("def ") {
             let name = t[4..].split('(').next().unwrap_or("").trim();
-            if name != "__init__" {
+            if name != "__init__" && name != "register" {
                 anyhow::bail!(
                     "method `{name}` is not a *cmd command — helper methods are not supported"
                 );
@@ -1118,6 +1118,10 @@ fn translate_block(
                 && lines[*pos].0 == indent
                 && (lines[*pos].1.starts_with("except") || lines[*pos].1.starts_with("finally"))
             {
+                if let Some((_, var)) = lines[*pos].1.split_once(" as ") {
+                    let var = var.trim().trim_end_matches(':').trim();
+                    env.vars.insert(var.to_string(), "__err".to_string());
+                }
                 *pos += 1;
                 let (ex, act2) = translate_block(lines, pos, indent + 1, env)?;
                 saw_action = saw_action || act2;
