@@ -1,0 +1,48 @@
+name: build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build static musl binary
+        env:
+          ELYS_GIT_SHA: ${{ github.sha }}
+        run: cargo build --release --target x86_64-unknown-linux-musl
+      - name: Strip
+        run: strip target/x86_64-unknown-linux-musl/release/elys-rust || true
+      - name: Smoke check
+        run: |
+          file target/x86_64-unknown-linux-musl/release/elys-rust
+          target/x86_64-unknown-linux-musl/release/elys-rust --version
+          target/x86_64-unknown-linux-musl/release/elys-rust --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: elys-rust-musl
+          path: |
+            target/x86_64-unknown-linux-musl/release/elys-rust
+            config.example.toml
+            README.md
+            modules/example.lua
+          if-no-files-found: error
+      - name: Publish prerelease with binary
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp target/x86_64-unknown-linux-musl/release/elys-rust ./elys-rust
+          gh release create "build-${{ github.run_number }}" ./elys-rust config.example.toml README.md \
+            --repo "${{ github.repository }}" --prerelease \
+            --title "ElysRust build ${{ github.run_number }}" \
+            --notes "Static musl binary from commit ${{ github.sha }}"

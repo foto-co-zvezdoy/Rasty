@@ -1,0 +1,8 @@
+/target
+config.toml
+*.session
+*.session-journal
+/workspace/
+db.json
+*.log
+__pycache__/
