@@ -438,6 +438,15 @@ async fn execute_actions(
         match action {
             Action::Edit(t) => edit_html(state, msg, t).await,
             Action::Reply(t) => respond_html(state, msg, t).await,
+            Action::SleepMs(ms) => {
+                tokio::time::sleep(Duration::from_millis(ms.min(30_000))).await;
+            }
+            Action::React(emoji) => {
+                let peer = resolve_peer_ref(state, msg.peer_id(), Some(msg)).await;
+                if let Err(e) = state.client.send_reactions(peer, msg.id(), emoji.as_str()).await {
+                    error!("module react failed: {e}");
+                }
+            }
             Action::Delete => {
                 let peer = resolve_peer_ref(state, msg.peer_id(), Some(msg)).await;
                 let client = state.client.clone();
@@ -697,6 +706,7 @@ async fn install_module(
                     t.lua
                 }
                 Err(e) => {
+                    warn!(filename = %filename, "dlm py translate rejected: {e:#}");
                     edit_html(state, msg,
                         format!(
                             "{} <b>Этот Python-модуль нельзя честно перевести:</b> <code>{}</code>\nПоддерживаются простые модули Hikka/Heroku (текст, аргументы, HTTP, настройки).",
@@ -1071,11 +1081,21 @@ async fn handle_command(state: &State, msg: grammers_client::update::Message) {
         }
         _ => {
 
+            let replied = msg.get_reply().await.ok().flatten();
             let ctx = CommandContext {
                 args: args.clone(),
                 chat_id: msg.peer_id().bot_api_dialog_id().unwrap_or(0),
                 sender_id: msg
                     .sender_id()
+                    .and_then(|id| id.bot_api_dialog_id())
+                    .unwrap_or(0),
+                reply_text: replied
+                    .as_ref()
+                    .map(|m| m.text().to_string())
+                    .unwrap_or_default(),
+                reply_sender_id: replied
+                    .as_ref()
+                    .and_then(|m| m.sender_id())
                     .and_then(|id| id.bot_api_dialog_id())
                     .unwrap_or(0),
             };

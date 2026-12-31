@@ -1,3 +1,5 @@
+
+
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 
@@ -30,7 +32,30 @@ const ALLOWED_IMPORTS: &[&str] = &[
     "import logging",
     "import requests",
     "import aiohttp",
+    "import random",
+    "import asyncio",
+    "import calendar",
+    "import json",
+    "import math",
+    "import datetime",
+    "from asyncio import sleep",
+    "from datetime import date",
+    "from datetime import datetime",
+    "from random import choice",
+    "from random import randint",
 ];
+
+fn import_allowed(t: &str) -> bool {
+    if ALLOWED_IMPORTS.iter().any(|a| t == *a) {
+        return true;
+    }
+
+    t.starts_with("from telethon.errors import")
+        || t.starts_with("from telethon.tl.types import")
+        || t.starts_with("from hikkatl.errors import")
+        || t.starts_with("from hikkatl.tl.types import")
+        || t.starts_with("from .. import")
+}
 
 pub struct Translated {
     pub lua: String,
@@ -67,7 +92,7 @@ fn truncate(s: &str) -> String {
 #[derive(Debug, Clone)]
 enum Seg {
     Lit(String),
-
+    
     Expr(String),
 }
 
@@ -92,17 +117,19 @@ fn segs_to_lua(segs: &[Seg]) -> String {
 
 #[derive(Default)]
 struct Env {
-
+    
     vars: HashMap<String, String>,
-
+    
     arg_lists: Vec<String>,
+    
+    reply_vars: Vec<String>,
     module_name: String,
 }
 
 impl Env {
     fn resolve_expr(&self, expr: &str) -> Result<Seg> {
         let expr = expr.trim();
-
+        
         if let Some(open) = expr.find('[') {
             if expr.ends_with(']') {
                 let var = expr[..open].trim();
@@ -115,7 +142,7 @@ impl Env {
                         )));
                     }
                 }
-
+                
                 if var == "self.config" {
                     let key = parse_plain_string(idx)?;
                     return Ok(Seg::Expr(format!(
@@ -132,10 +159,66 @@ impl Env {
         if let Some(lua) = self.vars.get(expr) {
             return Ok(Seg::Expr(lua.clone()));
         }
-
+        
         if let Some(var) = expr.strip_suffix(".text") {
             if let Some(lua) = self.vars.get(var.trim()) {
                 return Ok(Seg::Expr(lua.clone()));
+            }
+        }
+        
+        if let Some((var, _field)) = expr.split_once('.') {
+            if self.reply_vars.iter().any(|v| v == var.trim()) {
+                return Ok(Seg::Expr("ctx:reply_text()".to_string()));
+            }
+        }
+        
+        if let Some(base) = expr.strip_suffix("[::-1]") {
+            let inner = expr_to_lua(base.trim(), self)?;
+            return Ok(Seg::Expr(format!("tg.reverse(tostring({inner}))")));
+        }
+        
+        for (suffix, lua_fn) in [(".upper()", "string.upper"), (".lower()", "string.lower")] {
+            if let Some(base) = expr.strip_suffix(suffix) {
+                let inner = expr_to_lua(base.trim(), self)?;
+                return Ok(Seg::Expr(format!("{lua_fn}(tostring({inner}))")));
+            }
+        }
+        if let Some(base) = expr.strip_suffix(".strip()") {
+            let inner = expr_to_lua(base.trim(), self)?;
+            return Ok(Seg::Expr(format!(
+                "(tostring({inner}):match(\"^%s*(.-)%s*$\") or \"\")"
+            )));
+        }
+        
+        if let Some(inner) = expr.strip_prefix("int(").and_then(|p| p.strip_suffix(')')) {
+            let lua = expr_to_lua(inner.trim(), self)?;
+            return Ok(Seg::Expr(format!("(tonumber({lua}) or 0)")));
+        }
+        
+        if let Some(inner) = expr.strip_prefix("len(").and_then(|p| p.strip_suffix(')')) {
+            let lua = expr_to_lua(inner.trim(), self)?;
+            return Ok(Seg::Expr(format!("utf8.len(tostring({lua}))")));
+        }
+        
+        for prefix in ["random.choice(", "choice("] {
+            if let Some(inner) = expr.strip_prefix(prefix).and_then(|p| p.strip_suffix(')')) {
+                let items = split_args(inner.trim().trim_start_matches('[').trim_end_matches(']'));
+                let lua_items: Vec<String> = items
+                    .iter()
+                    .map(|it| parse_string_expr(it, self))
+                    .collect::<Result<Vec<_>>>()?;
+                return Ok(Seg::Expr(format!("tg.choice({{{}}})", lua_items.join(", "))));
+            }
+        }
+        
+        if let Some(inner) = expr.strip_prefix("random.randint(").and_then(|p| p.strip_suffix(')')) {
+            let args = split_args(inner);
+            if args.len() == 2 {
+                return Ok(Seg::Expr(format!(
+                    "tg.randint({}, {})",
+                    args[0].trim(),
+                    args[1].trim()
+                )));
             }
         }
         anyhow::bail!(
@@ -160,7 +243,7 @@ fn parse_plain_string(s: &str) -> Result<String> {
 fn parse_py_string<'a>(s: &'a str, env: &Env) -> Result<(Vec<Seg>, &'a str)> {
     let s = s.trim_start();
     let (is_f, s) = if let Some(rest) = s.strip_prefix('f').or_else(|| s.strip_prefix('F')) {
-
+        
         if rest.starts_with('"') || rest.starts_with('\'') {
             (true, rest)
         } else {
@@ -240,7 +323,7 @@ fn parse_py_string<'a>(s: &'a str, env: &Env) -> Result<(Vec<Seg>, &'a str)> {
 
 fn parse_string_expr(s: &str, env: &Env) -> Result<String> {
     let s = s.trim();
-
+    
     let mut parts: Vec<String> = Vec::new();
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
@@ -367,19 +450,52 @@ fn indent_of(line: &str) -> usize {
 }
 
 pub fn translate_py(source: &str) -> Result<Translated> {
+    let source_owned;
+    let source = if source.contains("eval(") {
+
+        let mut ok = true;
+        for part in source.split("eval(").skip(1) {
+            let inner: String = part.chars().take_while(|c| *c != ')').collect();
+            if !inner.trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                ok = false;
+            }
+        }
+        if ok {
+            source_owned = source.replace("eval(", "__elys_calc__(");
+            &source_owned
+        } else {
+            source
+        }
+    } else {
+        source
+    };
+    let scrubbed: String = source
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !(t.starts_with("from telethon.errors import")
+                || t.starts_with("from telethon.tl.types import")
+                || t.starts_with("from hikkatl.errors import")
+                || t.starts_with("from hikkatl.tl.types import"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     for (needle, reason) in FORBIDDEN {
-        if source.contains(needle) {
+        if scrubbed.contains(needle) {
             anyhow::bail!("module {reason} (`{needle}`) — not supported by the simple translator");
         }
     }
     for line in source.lines() {
         let t = line.trim();
         if t.starts_with("import ") || t.starts_with("from ") {
-            if !ALLOWED_IMPORTS.iter().any(|a| t == *a) {
+            if !import_allowed(t) {
                 anyhow::bail!("unsupported import: `{}`", truncate(t));
             }
         }
-        if t.starts_with("@loader.") && t != "@loader.tds" {
+        if t.starts_with("@loader.")
+            && !matches!(t, "@loader.tds" | "@loader.owner" | "@loader.unrestricted")
+            && !t.starts_with("@loader.command")
+        {
             anyhow::bail!("unsupported loader decorator: `{}`", truncate(t));
         }
     }
@@ -438,8 +554,7 @@ pub fn translate_py(source: &str) -> Result<Translated> {
                 module_name: mod_key.clone(),
                 ..Default::default()
             };
-            let mut body_lua: Vec<String> = Vec::new();
-            let mut saw_action = false;
+            let mut body_lines: Vec<(usize, String)> = Vec::new();
             while i < lines.len() {
                 let bline = lines[i];
                 let bt = bline.trim();
@@ -450,40 +565,13 @@ pub fn translate_py(source: &str) -> Result<Translated> {
                 if indent_of(bline) <= def_indent {
                     break;
                 }
+                body_lines.push((indent_of(bline), bt.to_string()));
                 i += 1;
-                if bt == "pass" || bt == "return" {
-                    continue;
-                }
-                if bt.starts_with("\"\"\"") || bt.starts_with("'''") {
-                    let q = &bt[..3];
-                    if bt.len() < 6 || !bt[3..].contains(q) {
-                        while i < lines.len() {
-                            let l = lines[i];
-                            i += 1;
-                            if l.contains(q) {
-                                break;
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                if let Some(url) = parse_aiohttp_get(bt) {
-                    env.vars.insert(
-                        "__aiohttp_url".to_string(),
-                        format!("http.get(\"{}\")", lua_escape(&url)),
-                    );
-                    continue;
-                }
-                if bt.starts_with("async with aiohttp.ClientSession") {
-                    continue;
-                }
-                let (lua_line, is_action) = translate_statement(bt, &mut env)?;
-                if let Some(l) = lua_line {
-                    body_lua.push(l);
-                }
-                saw_action = saw_action || is_action;
             }
+            let mut pos = 0usize;
+            let min_indent = body_lines.first().map(|(ind, _)| *ind).unwrap_or(def_indent + 1);
+            let (body_lua, saw_action) =
+                translate_block(&body_lines, &mut pos, min_indent, &mut env)?;
             if !saw_action {
                 anyhow::bail!("command `{cmd}` has no supported action (edit/reply/answer/delete)");
             }
@@ -505,7 +593,7 @@ pub fn translate_py(source: &str) -> Result<Translated> {
                     "method `{name}` is not a *cmd command — helper methods are not supported"
                 );
             }
-
+            
             let def_indent = indent_of(line);
             i += 1;
             while i < lines.len() {
@@ -549,13 +637,46 @@ fn parse_aiohttp_get(bt: &str) -> Option<String> {
 }
 
 fn translate_statement(bt: &str, env: &mut Env) -> Result<(Option<String>, bool)> {
+    
+    if let Some(rest) = bt.strip_prefix("return ") {
+        let (line, action) = translate_statement(rest.trim(), env)?;
+        let line = line.map(|l| format!("{l} return"));
+        return Ok((line, action));
+    }
+    if bt == "return" {
+        return Ok((Some("return".to_string()), false));
+    }
     let stmt = bt.strip_prefix("await ").unwrap_or(bt);
+    
+    for prefix in ["sleep(", "asyncio.sleep("] {
+        if let Some(inner) = call_args(stmt, prefix) {
+            let secs: f64 = inner.trim().parse().map_err(|_| {
+                anyhow!("sleep argument must be a number literal: `{}`", truncate(bt))
+            })?;
+            if secs > 30.0 {
+                anyhow::bail!("sleep longer than 30s is not supported in a command");
+            }
+            return Ok((Some(format!("tg.sleep({secs})")), false));
+        }
+    }
+    
+    if let Some((lhs, rhs)) = bt.split_once("+=") {
+        let var = lhs.trim();
+        if env.vars.contains_key(var) {
+            let expr = parse_string_expr(rhs.trim(), env)?;
+            return Ok((Some(format!("{var} = {var} .. {expr}")), false));
+        }
+    }
 
     if stmt == "message.delete()" {
         return Ok((Some("ctx:delete()".to_string()), true));
     }
-
-    for (prefix, lua_fn) in [("message.edit(", "edit"), ("message.reply(", "reply")] {
+    
+    for (prefix, lua_fn) in [
+        ("message.edit(", "edit"),
+        ("message.reply(", "reply"),
+        ("message.respond(", "reply"),
+    ] {
         if let Some(inner) = call_args(stmt, prefix) {
             let args = split_args(inner);
             if args.len() != 1 {
@@ -568,16 +689,16 @@ fn translate_statement(bt: &str, env: &mut Env) -> Result<(Option<String>, bool)
             return Ok((Some(format!("ctx:{lua_fn}({expr})")), true));
         }
     }
-
+    
     if let Some(inner) = call_args(stmt, "utils.answer(") {
         let args = split_args(inner);
-        if args.len() != 2 || args[0] != "message" {
+        if args.len() < 2 || args[0] != "message" {
             anyhow::bail!("unsupported utils.answer call: `{}`", truncate(bt));
         }
         let expr = parse_string_expr(&args[1], env)?;
         return Ok((Some(format!("ctx:edit({expr})")), true));
     }
-
+    
     if let Some(inner) = call_args(stmt, "self.db.set(") {
         let args = split_args(inner);
         if args.len() != 3 {
@@ -596,6 +717,24 @@ fn translate_statement(bt: &str, env: &mut Env) -> Result<(Option<String>, bool)
         ));
     }
 
+    if bt.contains("date.today()") {
+        if let Some(eq) = find_assignment(bt) {
+            let vars: Vec<&str> = bt[..eq].split(',').map(|v| v.trim()).collect();
+            if vars.len() == 3 {
+                for v in &vars {
+                    env.vars.insert(v.to_string(), v.to_string());
+                }
+                return Ok((
+                    Some(format!(
+                        "local {}, {}, {} = table.unpack(tg.today())",
+                        vars[0], vars[1], vars[2]
+                    )),
+                    false,
+                ));
+            }
+        }
+    }
+    
     if let Some(eq) = find_assignment(bt) {
         let (lhs, rhs) = bt.split_at(eq);
         let var = lhs.trim();
@@ -656,19 +795,19 @@ fn translate_assignment(
         env.vars.insert(var.to_string(), "ctx:args()".to_string());
         return Ok((None, false));
     }
-
+    
     if rhs.starts_with("utils.get_args(") {
         env.arg_lists.push(var.to_string());
         env.vars.insert(var.to_string(), "ctx:args()".to_string());
         return Ok((None, false));
     }
-
+    
     if rhs.starts_with("message.text.split(") || rhs == "message.text" {
         env.arg_lists.push(var.to_string());
         env.vars.insert(var.to_string(), "ctx:args()".to_string());
         return Ok((None, false));
     }
-
+    
     for (prefix, method) in [("requests.get(", "get"), ("requests.post(", "post")] {
         if let Some(inner) = call_args(rhs, prefix) {
             let args = split_args(inner);
@@ -694,7 +833,7 @@ fn translate_assignment(
             return Ok((Some(format!("local {var} = {lua_expr}")), false));
         }
     }
-
+    
     if rhs.ends_with(".text()") {
         if let Some(url_expr) = env.vars.get("__aiohttp_url").cloned() {
             env.vars.insert(var.to_string(), var.to_string());
@@ -702,7 +841,7 @@ fn translate_assignment(
         }
         anyhow::bail!("`await ....text()` without a preceding aiohttp session.get is not supported");
     }
-
+    
     if let Some(inner) = call_args(rhs, "self.db.get(") {
         let args = split_args(inner);
         if args.len() < 2 || args.len() > 3 {
@@ -725,15 +864,282 @@ fn translate_assignment(
             false,
         ));
     }
-
+    
     if rhs.starts_with("self.config[") {
         let lua = expr_to_lua(rhs, env)?;
         env.vars.insert(var.to_string(), var.to_string());
         return Ok((Some(format!("local {var} = {lua}")), false));
     }
-
+    
+    if rhs.starts_with("message.get_reply_message(") {
+        env.reply_vars.push(var.to_string());
+        env.vars.insert(var.to_string(), "ctx:reply_text()".to_string());
+        return Ok((None, false));
+    }
+    
+    if let Some(inner) = call_args(rhs, "__elys_calc__(") {
+        let lua = expr_to_lua(inner.trim(), env)?;
+        env.vars.insert(var.to_string(), var.to_string());
+        return Ok((
+            Some(format!(
+                "local {var} = tg.calc(tostring({lua})) or \"ошибка выражения\""
+            )),
+            false,
+        ));
+    }
+    
+    if let Some(inner) = call_args(rhs, "calendar.month(") {
+        let args = split_args(inner);
+        if args.len() == 2 {
+            env.vars.insert(var.to_string(), var.to_string());
+            return Ok((
+                Some(format!(
+                    "local {var} = tg.calendar(tonumber({}) or 0, tonumber({}) or 0)",
+                    expr_to_lua(&args[0], env)?,
+                    expr_to_lua(&args[1], env)?
+                )),
+                false,
+            ));
+        }
+    }
+    
+    if let Some((then_part, rest)) = rhs.split_once(" if ") {
+        if let Some((cond, else_part)) = rest.split_once(" else ") {
+            let cond_lua = translate_condition(cond.trim(), env)?;
+            let then_lua = expr_to_lua(then_part.trim(), env)
+                .or_else(|_| parse_string_expr(then_part.trim(), env))?;
+            let else_lua = expr_to_lua(else_part.trim(), env)
+                .or_else(|_| parse_string_expr(else_part.trim(), env))?;
+            env.vars.insert(var.to_string(), var.to_string());
+            return Ok((
+                Some(format!(
+                    "local {var} = ({cond_lua}) and ({then_lua}) or ({else_lua})"
+                )),
+                false,
+            ));
+        }
+    }
+    
+    if let Some(inner) = call_args(rhs, "int(") {
+        let lua = expr_to_lua(inner.trim(), env)?;
+        env.vars.insert(var.to_string(), var.to_string());
+        return Ok((Some(format!("local {var} = tonumber({lua}) or 0")), false));
+    }
+    
     let expr = parse_string_expr(rhs, env)
         .map_err(|e| anyhow!("unsupported assignment `{var} = ...`: {e:#}"))?;
     env.vars.insert(var.to_string(), var.to_string());
     Ok((Some(format!("local {var} = {expr}")), false))
+}
+
+fn translate_condition(cond: &str, env: &Env) -> Result<String> {
+    let cond = cond.trim();
+    if let Some(rest) = cond.strip_prefix("not ") {
+        return Ok(format!("not ({})", translate_condition(rest, env)?));
+    }
+    for (op, lua_op) in [(" and ", " and "), (" or ", " or ")] {
+        if let Some((a, b)) = cond.split_once(op) {
+            return Ok(format!(
+                "({}){lua_op}({})",
+                translate_condition(a, env)?,
+                translate_condition(b, env)?
+            ));
+        }
+    }
+    
+    for (needle, neg) in [(" not in ", true), (" in ", false)] {
+        if let Some((var, list)) = cond.split_once(needle) {
+            let items = split_args(list.trim().trim_start_matches('[').trim_end_matches(']'));
+            let var_lua = expr_to_lua(var.trim(), env)?;
+            let parts: Vec<String> = items
+                .iter()
+                .map(|it| parse_string_expr(it, env).map(|e| format!("tostring({var_lua}) == {e}")))
+                .collect::<Result<Vec<_>>>()?;
+            let joined = parts.join(" or ");
+            return Ok(if neg { format!("not ({joined})") } else { format!("({joined})") });
+        }
+    }
+    
+    for op in ["==", "!=", ">=", "<=", ">", "<"] {
+        if let Some((a, b)) = cond.split_once(op) {
+            let lua_op = if op == "!=" { "~=" } else { op };
+            let a_lua = expr_to_lua(a.trim(), env)
+                .or_else(|_| parse_string_expr(a.trim(), env))?;
+            let b_lua = expr_to_lua(b.trim(), env)
+                .or_else(|_| parse_string_expr(b.trim(), env))?;
+            return Ok(format!("({a_lua}) {lua_op} ({b_lua})"));
+        }
+    }
+    
+    if let Some(base) = cond.strip_suffix(".isdigit()") {
+        let lua = expr_to_lua(base.trim(), env)?;
+        return Ok(format!("(tostring({lua}):match(\"^%d+$\") ~= nil)"));
+    }
+    
+    if env.reply_vars.iter().any(|v| v == cond) {
+        return Ok("(ctx:reply_text() ~= \"\")".to_string());
+    }
+    if let Ok(lua) = expr_to_lua(cond, env) {
+        return Ok(format!("(tostring({lua}) ~= \"\" and tostring({lua}) ~= \"nil\")"));
+    }
+    anyhow::bail!("unsupported condition: `{}`", truncate(cond))
+}
+
+fn translate_block(
+    lines: &[(usize, String)],
+    pos: &mut usize,
+    min_indent: usize,
+    env: &mut Env,
+) -> Result<(Vec<String>, bool)> {
+    let mut out: Vec<String> = Vec::new();
+    let mut saw_action = false;
+    while *pos < lines.len() {
+        let (indent, bt) = &lines[*pos];
+        if *indent < min_indent {
+            break;
+        }
+        let bt = bt.clone();
+        let indent = *indent;
+        *pos += 1;
+        if bt == "pass" {
+            continue;
+        }
+        if bt.starts_with("\u{22}\u{22}\u{22}") || bt.starts_with("\u{27}\u{27}\u{27}") {
+            let q = &bt[..3];
+            if bt.len() < 6 || !bt[3..].contains(q) {
+                while *pos < lines.len() {
+                    let l = lines[*pos].1.clone();
+                    *pos += 1;
+                    if l.contains(q) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(url) = parse_aiohttp_get(&bt) {
+            env.vars.insert(
+                "__aiohttp_url".to_string(),
+                format!("http.get(\"{}\")", lua_escape(&url)),
+            );
+            
+            let (inner, act) = translate_block(lines, pos, indent + 1, env)?;
+            out.extend(inner);
+            saw_action = saw_action || act;
+            continue;
+        }
+        if bt.starts_with("async with aiohttp.ClientSession") {
+            let (inner, act) = translate_block(lines, pos, indent + 1, env)?;
+            out.extend(inner);
+            saw_action = saw_action || act;
+            continue;
+        }
+        
+        if let Some(cond) = bt
+            .strip_prefix("if ")
+            .and_then(|c| c.strip_suffix(':'))
+        {
+            let cond_lua = translate_condition(cond, env)?;
+            let (inner, act) = translate_block(lines, pos, indent + 1, env)?;
+            saw_action = saw_action || act;
+            out.push(format!("if {cond_lua} then"));
+            out.extend(inner.into_iter().map(|l| format!("  {l}")));
+            
+            loop {
+                if *pos >= lines.len() || lines[*pos].0 != indent {
+                    break;
+                }
+                let next = lines[*pos].1.clone();
+                if let Some(cond2) = next.strip_prefix("elif ").and_then(|c| c.strip_suffix(':')) {
+                    *pos += 1;
+                    let cond_lua = translate_condition(cond2, env)?;
+                    let (inner, act) = translate_block(lines, pos, indent + 1, env)?;
+                    saw_action = saw_action || act;
+                    out.push(format!("elseif {cond_lua} then"));
+                    out.extend(inner.into_iter().map(|l| format!("  {l}")));
+                } else if next == "else:" {
+                    *pos += 1;
+                    let (inner, act) = translate_block(lines, pos, indent + 1, env)?;
+                    saw_action = saw_action || act;
+                    out.push("else".to_string());
+                    out.extend(inner.into_iter().map(|l| format!("  {l}")));
+                    break;
+                } else {
+                    break;
+                }
+            }
+            out.push("end".to_string());
+            continue;
+        }
+        
+        if let Some(rest) = bt.strip_prefix("for ").and_then(|c| c.strip_suffix(':')) {
+            let (var, iter) = rest
+                .split_once(" in ")
+                .ok_or_else(|| anyhow!("unsupported for loop: `{}`", truncate(&bt)))?;
+            let var = var.trim();
+            let iter = iter.trim();
+            let header = if let Some(inner) = call_args(iter, "range(") {
+                let args = split_args(inner);
+                let (from, to) = if args.len() == 1 {
+                    ("1".to_string(), format!("({})", args[0].trim()))
+                } else if args.len() == 2 {
+                    (format!("({} + 1)", args[0].trim()), format!("({})", args[1].trim()))
+                } else {
+                    anyhow::bail!("range with step is not supported");
+                };
+                
+                format!("for {var} = {from}, math.min({to}, {from} + 99) do")
+            } else if iter.starts_with('[') {
+                let items = split_args(iter.trim_start_matches('[').trim_end_matches(']'));
+                let lua_items: Vec<String> = items
+                    .iter()
+                    .map(|it| parse_string_expr(it, env))
+                    .collect::<Result<Vec<_>>>()?;
+                format!("for _, {var} in ipairs({{{}}}) do", lua_items.join(", "))
+            } else if env.vars.contains_key(iter) {
+                format!("for {var} in tostring({iter}):gmatch(utf8.charpattern) do")
+            } else {
+                anyhow::bail!("unsupported for iterable: `{}`", truncate(iter));
+            };
+            env.vars.insert(var.to_string(), var.to_string());
+            let (inner, act) = translate_block(lines, pos, indent + 1, env)?;
+            saw_action = saw_action || act;
+            out.push(header);
+            out.extend(inner.into_iter().map(|l| format!("  {l}")));
+            out.push("end".to_string());
+            continue;
+        }
+
+        if bt == "try:" {
+            let (inner, act) = translate_block(lines, pos, indent + 1, env)?;
+            saw_action = saw_action || act;
+            let mut except_lines: Vec<String> = Vec::new();
+            if *pos < lines.len()
+                && lines[*pos].0 == indent
+                && (lines[*pos].1.starts_with("except") || lines[*pos].1.starts_with("finally"))
+            {
+                *pos += 1;
+                let (ex, act2) = translate_block(lines, pos, indent + 1, env)?;
+                saw_action = saw_action || act2;
+                except_lines = ex;
+            }
+            if except_lines.is_empty() {
+                out.extend(inner);
+            } else {
+                out.push("local __ok, __err = pcall(function()".to_string());
+                out.extend(inner.into_iter().map(|l| format!("  {l}")));
+                out.push("end)".to_string());
+                out.push("if not __ok then".to_string());
+                out.extend(except_lines.into_iter().map(|l| format!("  {l}")));
+                out.push("end".to_string());
+            }
+            continue;
+        }
+        let (lua_line, is_action) = translate_statement(&bt, env)?;
+        if let Some(l) = lua_line {
+            out.push(l);
+        }
+        saw_action = saw_action || is_action;
+    }
+    Ok((out, saw_action))
 }
